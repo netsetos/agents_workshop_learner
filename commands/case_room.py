@@ -87,12 +87,12 @@ limit, as the Desk runs it (tool_loop()). The stop rules: achieved (a second pay
 written); irrelevant (the resignation withdrawn, or the tenant's casework switch thrown to off: the run drains at its
 next step, its board kept); the gate's pause; a fact missing (the run ends needs_fact and its board waits, at rest:
 once the case file gives the facts the lines asked for and nothing else changed, the run goes on from the gatekeeper on
-the same board, the lead planning again on the facts it now holds, with a fresh round of dispatches: facts_supplied(),
-supplied_update()); unachievable (a line no document of the company covers); a stall (two dispatches in a row with
-nothing new, for a find code's own search can reach or a line the reckoner was sent to work out from the board, bring
-one replan, and a second stall stops the case and tells People Ops); the limits (a slice the treasurer cannot grant
-stops the case, the board kept); and the verification lock (a draft the auditor's or the Advocate's checks fail is
-never signed).
+the same board, the lead planning again on the facts it now holds, with a fresh round of dispatches:
+shared/ff_case.facts_supplied(), supplied_update()); unachievable (a line no document of the company covers); a stall
+(two dispatches in a row with nothing new, for a find code's own search can reach or a line the reckoner was sent to
+work out from the board, bring one replan, and a second stall stops the case and tells People Ops); the limits (a slice
+the treasurer cannot grant stops the case, the board kept); and the verification lock (a draft the auditor's or the
+Advocate's checks fail is never signed).
 
 THE ARMS. swarm (S) is the Case Room. lplus (L+) is the same workflow - the gatekeeper, the board, the registrar, the
 clocks, the auditor, the Advocate's code checks, the slots, the seats, the hand-over - with one agent in place of the
@@ -147,7 +147,7 @@ import re
 import sys
 import threading
 import warnings
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -675,35 +675,6 @@ def rounds(state: dict) -> int:
     """The rounds of dispatches a role may have, MAX_DISPATCH each: the first, one more after a stall's replan, and one
     more each time the initiator supplied a missing fact."""
     return 1 + (state.get("stalls") or 0) + (state.get("supplied") or 0)
-
-
-def missing_facts(facts: dict) -> list[str]:
-    """The facts a case's lines need that it does not hold: what the auditor's missing:<line> findings ask the
-    initiator for."""
-    return sorted({k for ln in ff_case.lines_for(facts) if ln["calculator"] for k in ln["needs"]
-                   if (facts or {}).get(k) is None})
-
-
-def facts_supplied(held: dict, case: dict) -> tuple[dict, str | None]:
-    """What a case file now gives that a board waiting on a fact asked for (held: the board's case): ({fact: value}
-    for each missing fact the case file now holds, None); ({}, None) while it holds none of them; ({}, why) when it
-    changes anything else - the company, the case, the opener, a note, a fact the board holds - or adds a fact no line
-    asked for, which is a new case and not a fact supplied, or gives one that is not of its kind
-    (shared/ff_case.fact_errors)."""
-    for key in ("tenant", "id", "opened_by", "said"):
-        if (case or {}).get(key) != (held or {}).get(key):
-            return {}, f"the case file changed its {key.replace('_', ' ')}: that is a new case"
-    was, now = (held or {}).get("facts") or {}, (case or {}).get("facts") or {}
-    changed = sorted(k for k, v in was.items() if v is not None and now.get(k) != v)
-    if changed:
-        return {}, f"the case file changed {', '.join(changed)}, which the board holds: a correction is a new case"
-    asked = set(missing_facts(was))
-    extra = sorted(k for k, v in now.items() if v is not None and was.get(k) is None and k not in asked)
-    if extra:
-        return {}, f"the case file adds {', '.join(extra)}, which no line asked for: that is a new case"
-    supplied = {k: now[k] for k in sorted(asked) if now.get(k) is not None}
-    errors = ff_case.fact_errors({**was, **supplied}) if supplied else []
-    return ({}, "; ".join(errors)) if errors else (supplied, None)
 
 
 def supplied_update(values: dict, supplied: dict) -> dict:
@@ -1346,14 +1317,44 @@ def casework_mode(ctx: dict) -> str:
 def span(name: str, arm: str, role: str | None = None):
     """A trace span for one step of a run, or for the whole case (OpenTelemetry's, when installed; nothing otherwise).
     Its attributes are the arm, the step and the role, and later the step's calls and rupees: never a passage, a note,
-    a question or a figure (the report: trace content capture stays off)."""
+    a question or a figure (the report: trace content capture stays off).
+
+    A seat's pause is no error. interrupt() raises LangGraph's GraphInterrupt, whose message is the seat's request:
+    the statement and its figures at the sign-off, the plan at its review, the point and its readings at a ruling.
+    OpenTelemetry would record that exception, message and stack, and mark the span an error (10 December 2026: a
+    lane's sign-off span held the statement). So the span only says case_room.paused; any other exception is recorded
+    as OpenTelemetry records it."""
     try:
         from opentelemetry import trace
     except ImportError:
         return nullcontext(None)
-    return trace.get_tracer("documind.case_room").start_as_current_span(
-        f"case_room.{name}", attributes={"case_room.arm": arm, "case_room.step": name,
-                                         "case_room.role": role or name})
+    return _traced(trace, name, arm, role)
+
+
+@contextmanager
+def _traced(trace, name: str, arm: str, role: str | None):
+    with trace.get_tracer("documind.case_room").start_as_current_span(
+            f"case_room.{name}", attributes={"case_room.arm": arm, "case_room.step": name,
+                                             "case_room.role": role or name},
+            record_exception=False, set_status_on_exception=False) as sp:
+        try:
+            yield sp
+        except BaseException as e:
+            if paused(e):
+                sp.set_attribute("case_room.paused", True)
+            else:
+                sp.record_exception(e)
+                sp.set_status(trace.Status(trace.StatusCode.ERROR, f"{type(e).__name__}: {e}"))
+            raise
+
+
+def paused(e: BaseException) -> bool:
+    """A seat's pause, not a failure: LangGraph's GraphInterrupt, which interrupt() raises."""
+    try:
+        from langgraph.errors import GraphInterrupt
+    except ImportError:
+        return False
+    return isinstance(e, GraphInterrupt)
 
 
 def build(arm: str, checkpointer=None):

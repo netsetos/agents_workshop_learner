@@ -75,7 +75,7 @@
     {
       "lesson": "1.1",
       "title": "Understand source, tenant, page and chunk contracts",
-      "source_sha": "77b8143fc03414b24b415247dcdb9fa88ec56b1b",
+      "source_sha": "7277054b97dddc272a1b324797d585f81fb07401",
       "source_kind": "main_html",
       "demos": 8
     },
@@ -593,7 +593,7 @@
     {
       "lesson": "10.12",
       "title": "Assemble the Case Room",
-      "source_sha": "7e470d36537e122a172259d8a2ea6b1fd2d3d6e2",
+      "source_sha": "f03a727fbf080e636710065a54c63558e976dc9d",
       "source_kind": "main_html",
       "demos": 14
     },

@@ -56,12 +56,23 @@ THE CASE ROUTES (shared/cases.py, shared/roles.py):
     POST /v1/cases/{id}/status      the queue moves a case along
     GET  /v1/cases/offer            what the person may raise here: the Desk's switches, the case types whose queue is
                                     configured, and the POSH card's offices, members and Local Committee contacts
+    GET  /v1/cases/{id}/casework    the Case Room's side of an exit-dues case, for the payroll queue's readers
+    POST /v1/cases/{id}/casework    a payroll person starts the Case Room on it, with the facts they confirm and
+                                    what is proposed on it
+    POST /v1/cases/{id}/casework/facts  the person who opened it gives the facts it waits for
+    POST /v1/cases/{id}/casework/review  the person who started it approves a plan that departs from the template,
+                                    or rejects it with a reason
+    POST /v1/cases/{id}/casework/sign  a second payroll person signs the statement it drafts, or sends it back
+    GET  /v1/casework/rulings       the contested points waiting for a ruling, for the company's legal reviewers
+    POST /v1/cases/{id}/casework/rule  a legal reviewer chooses one reading of the point, with a reason
+                                    (the last seven: services/chat/casework_desk.py, after Module 10)
 
 Every one takes the person from _principal(request, caller), and only from there: caller(request), unless the Google
 Chat bridge names a person (services/chat/delegation.py). {id} matches a case id only (32 hex digits), so a later
 route such as /v1/cases/offer is never taken for a case. The tenant is the roster's (tenant_for), never a request
 field. The records live in Firestore, so on the local profile these routes answer 501. tenant_settings is read
-through settings(), once a minute per tenant.
+through settings(), once a minute per tenant. GET /v1/cases names the tenant's casework switch to the payroll queue's
+readers, so the Desk page can offer the Case Room's start without a call a case.
 
 THE ROUTED DESK (workshop lesson 10.4: services/chat/desk_router.py decides a turn, desk_graph.py answers it):
 
@@ -112,14 +123,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from functools import lru_cache
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional, Union
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.convertors import Convertor, register_url_convertor
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as RefusedHTTP
 
+import casework_desk
 import delegation
 import desk_router
 import desk_routes
@@ -388,6 +400,119 @@ class CaseStatus(BaseModel):
     status: Literal["acknowledged", "in_progress", "resolved", "closed"]
 
 
+class CaseworkFacts(BaseModel):
+    """The facts a payroll person confirms to start the Case Room (shared/ff_case.FACTS): a date, a wage in whole
+    rupees, service in whole years and months, a flag true or false. No proposal (CaseworkStart.proposed holds them),
+    and no basic pay (ff_case.CONFIRMED says why); casework_desk.start() asks for the rest a case's kind needs."""
+    model_config = ConfigDict(extra="forbid")
+
+    event: Literal["resignation", "removal", "dismissal", "retrenchment", "expiry"]
+    ack_date: Optional[date] = None
+    last_working_day: date
+    grade: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,15}$")
+    confirmed: bool
+    on_probation: bool
+    managerial: bool
+    state: str = Field(min_length=1, max_length=40)
+    monthly_wage: int = Field(ge=1, le=100_000_000)
+    service_years: int = Field(ge=0, le=60)
+    service_months: int = Field(ge=0, le=11)
+    fixed_term: bool
+    term_expired: Optional[bool] = None
+    leave_balance: int = Field(ge=0, le=1000)
+
+
+class Deduction(BaseModel):
+    """A deduction proposed from the final wages: its head (shared/ff_case.DEDUCTION_HEADS) and amount, whole rupees."""
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["deduction"]
+    head: Literal["notice_pay", "damage", "advance", "joining_bonus", "training_bond"]
+    amount: int = Field(ge=1, le=100_000_000)
+
+
+class Hold(BaseModel):
+    """A hold of the settlement until exit clearance is done."""
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["hold_until_clearance"]
+
+
+class SetOff(BaseModel):
+    """Days of earned leave the employee asks to set off against the notice period."""
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["set_off_leave"]
+    days: int = Field(ge=1, le=1000)
+
+
+class StatedCap(BaseModel):
+    """An encashment cap a manager stated for the handbook's LV-07, in days."""
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["stated_cap"]
+    value: int = Field(ge=1, le=1000)
+
+
+class CaseworkStart(BaseModel):
+    """The facts the person confirms and what is proposed on the case (shared/ff_case.PROPOSALS, by its kind): who
+    proposed each is the form's, never a field (casework_desk.PROPOSED_BY)."""
+    model_config = ConfigDict(extra="forbid")
+
+    facts: CaseworkFacts
+    proposed: list[Annotated[Union[Deduction, Hold, SetOff, StatedCap], Field(discriminator="kind")]] = Field(
+        default_factory=list, max_length=8)
+
+
+class CaseworkSupplied(BaseModel):
+    """The facts a case waiting for one may ask for (shared/ff_case.missing_facts(): those a line needs, the months with
+    the years), each of its kind as CaseworkFacts types it; casework_desk.supply() takes those it asks and no other."""
+    model_config = ConfigDict(extra="forbid")
+
+    event: Optional[Literal["resignation", "removal", "dismissal", "retrenchment", "expiry"]] = None
+    ack_date: Optional[date] = None
+    last_working_day: Optional[date] = None
+    monthly_wage: Optional[int] = Field(default=None, ge=1, le=100_000_000)
+    service_years: Optional[int] = Field(default=None, ge=0, le=60)
+    service_months: Optional[int] = Field(default=None, ge=0, le=11)
+    leave_balance: Optional[int] = Field(default=None, ge=0, le=1000)
+
+
+class CaseworkSupply(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    facts: CaseworkSupplied
+
+
+class CaseworkSign(BaseModel):
+    """A sign-off: approve, with each blocking finding acknowledged by its id, or reject with a reason. Who answers is
+    the verified person, never a field."""
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["approve", "reject"]
+    reason: str = Field(default="", max_length=1000)
+    acknowledged: list[str] = Field(default_factory=list, max_length=50)
+
+
+class CaseworkReview(BaseModel):
+    """A plan review: approve the plan that departs from the template, or reject it with a reason, and the template
+    runs unchanged. Who answers is the verified person, never a field."""
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["approve", "reject"]
+    reason: str = Field(default="", max_length=1000)
+
+
+class CaseworkRule(BaseModel):
+    """A ruling: the contested point it answers (the one the page showed), the reading chosen by its id, and the
+    reason. Who rules is the verified person, never a field."""
+    model_config = ConfigDict(extra="forbid")
+
+    point: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    reading: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    reason: str = Field(default="", max_length=1000)
+
+
 def _principal(request: Request, caller) -> dict:
     """Who is asking, for every Desk and case route. The chat door calls caller() itself."""
     return delegation.principal(request, caller, _hooks["tenant_for"], settings)
@@ -410,11 +535,15 @@ def _db():
     return _client()
 
 
-def _queues(tenant: str) -> dict:
+def _settings_doc(tenant: str) -> dict:
     try:
-        return (settings(tenant) or {}).get("case_queues") or {}
+        return settings(tenant) or {}
     except Exception:  # noqa: BLE001 - a case shows its queue and clock, so it waits for a readable configuration
         raise HTTPException(503, "the company's case queues could not be read: try again in a minute")
+
+
+def _queues(tenant: str) -> dict:
+    return _settings_doc(tenant).get("case_queues") or {}
 
 
 def _call(fn, *args, **kwargs):
@@ -475,11 +604,13 @@ def list_cases(request: Request) -> dict:
     who = _who(request)
     db = _db()
     held = roles.roles_for(db, who["tenant"], who["email"])
-    queues = _queues(who["tenant"])
+    doc = _settings_doc(who["tenant"])
+    queues = doc.get("case_queues") or {}
     got = cases.list_for(db, who["tenant"], who["email"], held)
     return {"email": who["email"], "tenant": who["tenant"], "roles": held,
             "inbox": [cases.view(r, queues) for r in got["inbox"]], "mine": [cases.view(r, queues) for r in got["mine"]],
-            "more": got["more"]}
+            "more": got["more"],
+            "casework": casework_desk.mode(doc) if set(held) & set(casework_desk.READERS) else None}
 
 
 @router.get("/v1/cases/offer")
@@ -520,6 +651,76 @@ def set_case_status(case_id: str, body: CaseStatus, request: Request) -> dict:
     queues = _queues(who["tenant"])            # before the change: a failed read must not hide a change made
     rec = _call(cases.set_status, db, case_id, who["tenant"], who["email"], held, body.status)
     return cases.view(rec, queues)
+
+
+@router.get("/v1/cases/{case_id:case_id}/casework")
+def casework_view(case_id: str, request: Request) -> dict:
+    who = _who(request)
+    db = _db()
+    held = roles.roles_for(db, who["tenant"], who["email"])
+    return _call(casework_desk.view, db, who["tenant"], who["email"], held, case_id, _settings_doc(who["tenant"]))
+
+
+@router.post("/v1/cases/{case_id:case_id}/casework")
+def casework_start(case_id: str, body: CaseworkStart, request: Request) -> dict:
+    who = _who(request)
+    db = _db()
+    held = roles.roles_for(db, who["tenant"], who["email"])
+    doc = _settings_doc(who["tenant"])        # before the change: a failed read must not hide a change made
+    facts = _call(casework_desk.facts_of, body.facts.model_dump(), [p.model_dump() for p in body.proposed])
+    _call(casework_desk.start, db, who["tenant"], who["email"], held, case_id, facts, doc)
+    return _call(casework_desk.view, db, who["tenant"], who["email"], held, case_id, doc)
+
+
+@router.post("/v1/cases/{case_id:case_id}/casework/facts")
+def casework_supply(case_id: str, body: CaseworkSupply, request: Request) -> dict:
+    who = _who(request)
+    db = _db()
+    held = roles.roles_for(db, who["tenant"], who["email"])
+    doc = _settings_doc(who["tenant"])
+    given = _call(casework_desk.facts_kept, body.facts.model_dump())
+    _call(casework_desk.supply, db, who["tenant"], who["email"], held, case_id, given, doc)
+    return _call(casework_desk.view, db, who["tenant"], who["email"], held, case_id, doc)
+
+
+@router.post("/v1/cases/{case_id:case_id}/casework/sign")
+def casework_sign(case_id: str, body: CaseworkSign, request: Request) -> dict:
+    who = _who(request)
+    db = _db()
+    held = roles.roles_for(db, who["tenant"], who["email"])
+    doc = _settings_doc(who["tenant"])
+    _call(casework_desk.sign, db, who["tenant"], who["email"], held, case_id, body.decision, body.reason,
+          body.acknowledged, doc)
+    return _call(casework_desk.view, db, who["tenant"], who["email"], held, case_id, doc)
+
+
+@router.post("/v1/cases/{case_id:case_id}/casework/review")
+def casework_review(case_id: str, body: CaseworkReview, request: Request) -> dict:
+    who = _who(request)
+    db = _db()
+    held = roles.roles_for(db, who["tenant"], who["email"])
+    doc = _settings_doc(who["tenant"])
+    _call(casework_desk.review, db, who["tenant"], who["email"], held, case_id, body.decision, body.reason, doc)
+    return _call(casework_desk.view, db, who["tenant"], who["email"], held, case_id, doc)
+
+
+@router.get("/v1/casework/rulings")
+def casework_rulings(request: Request) -> dict:
+    who = _who(request)
+    db = _db()
+    held = roles.roles_for(db, who["tenant"], who["email"])
+    return _call(casework_desk.rulings, db, who["tenant"], who["email"], held, _settings_doc(who["tenant"]))
+
+
+@router.post("/v1/cases/{case_id:case_id}/casework/rule")
+def casework_rule(case_id: str, body: CaseworkRule, request: Request) -> dict:
+    who = _who(request)
+    db = _db()
+    held = roles.roles_for(db, who["tenant"], who["email"])
+    doc = _settings_doc(who["tenant"])
+    _call(casework_desk.rule, db, who["tenant"], who["email"], held, case_id, body.point, body.reading, body.reason,
+          doc)
+    return _call(casework_desk.rulings, db, who["tenant"], who["email"], held, doc)
 
 
 # ---------------------------------------------------------------- the routed Desk (workshop lesson 10.4)

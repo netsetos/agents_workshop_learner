@@ -21,6 +21,7 @@ writes no checkpoint), and the case routes end to end. Without the pins it is sk
 DOCUMIND_REQUIRE_LIBS=1 a missing pin is an error instead.
 """
 import asyncio
+import base64
 import contextlib
 import copy
 import importlib.util
@@ -42,7 +43,8 @@ KIT = Path(__file__).resolve().parents[2]
 for p in (str(KIT / "services/chat"), str(KIT)):
     if p not in sys.path:
         sys.path.insert(0, p)
-from shared import cases, desk_law, desk_recall, desk_rules, identifiers, roles  # noqa: E402
+from shared import cases, desk_law, desk_recall, desk_rules, ff_case, identifiers, roles  # noqa: E402
+import casework_desk  # noqa: E402 - services/chat/casework_desk.py: shared/ at import, commands/case_seats.py when signing
 
 FRAMEWORKS = all(importlib.util.find_spec(m) for m in ("langchain", "langgraph", "google.adk", "fastapi"))
 REQUIRE = os.environ.get("DOCUMIND_REQUIRE_LIBS") == "1"
@@ -144,7 +146,9 @@ class Query:
                 continue
             ok = True
             for field, op, value in self.filters:
-                v = doc.get(field)
+                v = doc
+                for part in field.split("."):              # a dotted path reads into maps, as Firestore's does
+                    v = v.get(part) if isinstance(v, dict) else None
                 ok = ok and ((op == "==" and v == value) or (op == "in" and v in value) or
                              (op == "<=" and v is not None and v <= value) or
                              (op == "array_contains" and isinstance(v, list) and value in v))
@@ -616,6 +620,525 @@ class CaseTests(Lane):
 
 
 # ------------------------------------------------------------------ the case table against the corpus
+# ------------------------------------------------------------------ the Case Room's two human steps on the Desk
+PAY2, PAY3 = "pay2@example.com", "pay3@example.com"
+ON = {"casework": "on"}
+FACTS = {"event": "resignation", "ack_date": "2026-10-05", "last_working_day": "2026-12-04", "grade": "E3",
+         "confirmed": True, "on_probation": False, "managerial": False, "state": "Karnataka", "monthly_wage": 52000,
+         "service_years": 7, "service_months": 8, "fixed_term": False, "leave_balance": 50}
+BLOCKING = {"id": "advocate:deductions_cap_fifty_per_cent", "finding": "advocate:deductions_cap_fifty_per_cent",
+            "why": "the proposed deductions come to more than half of the final wages"}
+PROPOSED = [{"kind": "deduction", "head": "notice_pay", "amount": 24000}, {"kind": "hold_until_clearance"},
+            {"kind": "set_off_leave", "days": 20}, {"kind": "stated_cap", "value": 100}]   # as the route takes them
+REQUEST = {"seat": "payroll_approver", "case": "x", "asks": "the statement, for a second payroll person's sign-off",
+           "decisions": ["approve", "reject"], "due_by": "2026-12-08", "statement": "Full and final settlement.",
+           "findings": [], "points": ["damage_deduction"], "tracks": {"pay_now": ["wages_due"],
+                                                                     "dispute": ["damage_deduction"]},
+           "advocacy": [], "interpretations": [], "blocking": [BLOCKING]}
+# The other two seats' requests, in commands/case_room.py's shapes: the initiator's plan review, and a contested point
+# for the legal reviewer (ff-acme-under-five-years', as the worker copies it into asks.legal).
+PLAN = {"seat": "initiator", "case": "x", "asks": "a plan that departs from the approved template",
+        "decisions": ["approve", "reject"], "due_by": "2026-10-06",
+        "plan": {"steps": [{"step": "scout", "role": "statute_scout", "find": ["wages_due_s17_2"]},
+                           {"step": "archivist", "date": "2026-10-05"}]},
+        "departures": ["an Archivist query: which handbook version was in force on 2026-10-05"],
+        "template": {"steps": [{"step": "scout", "role": "statute_scout", "find": ["wages_due_s17_2"]}]}}
+POINT = {"seat": "legal_reviewer", "case": "x", "asks": "a contested point the Bench escalated", "decisions": ["decide"],
+         "due_by": None, "point": "gratuity_deemed_fifth_year",
+         "question": "With four completed years and most of a fifth, is gratuity payable on this resignation?",
+         "candidates": [{"id": "deemed", "says": "Payable: s.54(B) deems the fifth year from 240 days' actual work.",
+                         "floor": ["gratuity_deemed_year"], "basis": "Code on Social Security, 2020, s.54(B)(a)",
+                         "by": ["Kerala High Court, as secondary sources report it"], "quotes": []},
+                        {"id": "five_completed", "says": "Not payable: s.53(1) asks five years of continuous service.",
+                         "floor": ["gratuity_five_years"], "basis": "Code on Social Security, 2020, s.53(1)", "by": [],
+                         "quotes": ["Gratuity shall be payable to an employee on the termination of his employment"]}],
+         "favourable": "deemed", "votes": {"deemed": 0, "five_completed": 2},
+         "evidence": [{"claim": "gratuity_rate", "quote": "For every completed year of service or part thereof"}],
+         "basis": "Code on Social Security, 2020, s.54(B)(a), with s.53(1)"}
+GRC2 = "grc2@example.com"
+
+
+class Published:
+    """Pub/Sub's topics.publish as the casework module calls it: each message decoded, or a status that refuses."""
+    decode = staticmethod(lambda body: json.loads(base64.b64decode(body["messages"][0]["data"])))
+
+    def __init__(self):
+        self.sent, self.urls, self.status = [], [], 200
+
+    def post(self, url, json=None, timeout=None):
+        self.urls.append(url)
+        if self.status != 200:
+            return types.SimpleNamespace(status_code=self.status, json=lambda: {})
+        self.sent.append(self.decode(json))
+        return types.SimpleNamespace(status_code=200, json=lambda: {"messageIds": [str(len(self.sent))]})
+
+
+class CaseworkDeskTests(Lane):
+    """services/chat/casework_desk.py: who may start the Case Room on a case and with which facts, and who may sign the
+    statement it drafts, by the board's own rule (commands/case_seats.refuse())."""
+
+    def setUp(self):
+        super().setUp()
+        for e, held in ((PAY2, ["payroll"]), (PAY3, ["payroll"]), (GRC2, ["grc_member"])):
+            self.db.collection("tenants").document("acme").collection("members").document(e).set({"email": e})
+            roles.role_ref(self.db, "acme", e).set({"roles": held})
+        self.pub, self.rows = Published(), []
+        self.case = self.opened("exit_dues", last_working_day=date(2026, 12, 4))
+        self.cid = self.case["case_id"]
+        for p in (patch.dict(os.environ, {"GOOGLE_CLOUD_PROJECT": "documind-ai-YOUR-ID"}),
+                  patch.object(casework_desk.log, "info", lambda line: self.rows.append(json.loads(line)))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def start(self, who=PAY, facts=None, doc=ON, cid=None):
+        return casework_desk.start(self.db, "acme", who, self.roles(who), cid or self.cid,
+                                   {**FACTS, "proposed": []} if facts is None else facts, doc, now=T0, session=self.pub)
+
+    def sign(self, who, decision="approve", reason="", acknowledged=(), doc=ON):
+        return casework_desk.sign(self.db, "acme", who, self.roles(who), self.cid, decision, reason, acknowledged, doc,
+                                  now=T0, session=self.pub)
+
+    def view(self, who, doc=ON):
+        return casework_desk.view(self.db, "acme", who, self.roles(who), self.cid, doc)
+
+    def refused(self, fn, *a, **k) -> tuple[int, str]:
+        with self.assertRaises(cases.CaseError) as got:
+            fn(*a, **k)
+        return got.exception.status, got.exception.detail
+
+    def files(self) -> dict:
+        return {p.split("/", 1)[1]: d for p, d in self.db.docs.items() if p.startswith("casework/")}
+
+    def asks(self, used=0, refused=None):
+        """The board waits at the sign-off, as the casework worker writes it into the case file (worker.ask())."""
+        self.wait_at("sign_off", "payroll_approver", REQUEST, used, refused)
+
+    def wait_at(self, name, seat, request, used=0, refused=None, cid=None):
+        """The board waits at a seat, as the casework worker writes it into the case file (worker.ask()): one list's
+        name, the seat, the request as the graph asked, the answers taken there and why it refused the last."""
+        cid = cid or self.cid
+        self.db.collection("casework").document(cid).update(
+            {"asks": {name: {"seat": seat, "request": {**request, "case": cid}, "used": used, "refused": refused}}})
+
+    def review(self, who, decision="approve", reason="", doc=ON):
+        return casework_desk.review(self.db, "acme", who, self.roles(who), self.cid, decision, reason, doc, now=T0,
+                                    session=self.pub)
+
+    def rule(self, who, reading="deemed", reason="the fifth year is deemed", point=POINT["point"], doc=ON, cid=None):
+        return casework_desk.rule(self.db, "acme", who, self.roles(who), cid or self.cid, point, reading, reason, doc,
+                                  now=T0, session=self.pub)
+
+    def rulings(self, who, doc=ON):
+        return casework_desk.rulings(self.db, "acme", who, self.roles(who), doc)
+
+    def exit_case(self, who, token):
+        """Another leaver's exit-dues case, sent and started by the first payroll person."""
+        cid = self.opened("exit_dues", who=who, token=token, last_working_day=date(2026, 12, 4))["case_id"]
+        self.start(cid=cid)
+        return cid
+
+    def test_a_start_writes_one_case_file_and_one_message(self):
+        file = self.start()
+        self.assertEqual(self.files(), {self.cid: file})
+        self.assertEqual((file["id"], file["tenant"], file["source"]), (self.cid, "acme", "desk"))
+        self.assertEqual(file["opened_by"], {"email": PAY, "roles": ["payroll"], "tenant": "acme"})   # the person
+        self.assertEqual(file["facts"], {**FACTS, "proposed": []})
+        self.assertEqual(file["said"], [{"by": "employee", "text": "my words"}])        # the leaver's, for the gate
+        self.assertEqual(file["seats"], {"sign_off": []})
+        self.assertEqual(self.pub.sent, [{"tenant": "acme", "case_id": self.cid, "action": "open"}])
+        self.assertEqual(self.pub.urls, ["https://pubsub.googleapis.com/v1/projects/documind-ai-YOUR-ID/topics/"
+                                         "documind-casework:publish"])
+        self.assertEqual(self.db.cases()[self.cid]["casework"], {"stage": "queued", "mode": "on", "updated_at": T0})
+        self.assertEqual(self.actions(), ["case.open", "case.update"])
+        self.assertEqual(self.events[-1]["meta"], {"status": "open", "by": "queue", "casework": "started"})
+        self.assertNotIn("@", json.dumps(self.events[-1]["actor"]))                    # a case reference, never a name
+        # The same press again: no second case file, and no second message once the Case Room has the case.
+        self.start()
+        self.assertEqual((len(self.files()), len(self.pub.sent), self.actions()), (1, 1, ["case.open", "case.update"]))
+        # A correction, or another person's start, is a new case: refused.
+        self.assertEqual(self.refused(self.start, facts={**FACTS, "monthly_wage": 53000, "proposed": []})[0], 409)
+        self.assertEqual(self.refused(self.start, who=PAY2)[0], 409)
+        self.assertEqual([(r["action"], r["outcome"]) for r in self.rows],
+                         [("start", "started"), ("start", "already_taken_up")])
+        self.assertTrue(all(set(r) == {"event", "action", "tenant", "case", "outcome", "decision"} for r in self.rows))
+        self.assertNotIn("@", json.dumps(self.rows))                                  # no name, fact or figure
+        self.assertNotIn("52000", json.dumps(self.rows))
+
+    def test_a_message_that_did_not_go_out_is_sent_by_the_next_press(self):
+        self.pub.status = 500
+        self.assertEqual(self.refused(self.start), (503, "the Case Room could not be reached just now: what you sent "
+                                                         "is kept, press again in a minute to send it"))
+        self.assertEqual((len(self.files()), self.db.cases()[self.cid].get("casework")), (1, None))
+        self.pub.status = 200
+        self.start()
+        self.assertEqual((len(self.files()), self.pub.sent), (1, [{"tenant": "acme", "case_id": self.cid,
+                                                                   "action": "open"}]))
+        self.assertEqual(self.db.cases()[self.cid]["casework"]["stage"], "queued")
+        self.assertEqual([(r["action"], r["outcome"]) for r in self.rows], [("start", "publish_failed"),
+                                                                            ("start", "again")])
+
+    def test_who_starts_it_and_on_which_case(self):
+        self.assertEqual(self.refused(self.start, who=HR), (403, "the Case Room is started by a payroll person"))
+        self.assertEqual(self.refused(self.start, who=ME)[0], 403)
+        for doc in ({}, {"casework": "shadow"}, {"casework": "off"}, {"casework": "yes"}):
+            self.assertEqual(self.refused(self.start, doc=doc)[0], 409, doc)
+        grievance = self.opened("grievance", token="press-0002")["case_id"]
+        self.assertEqual(self.refused(self.start, cid=grievance)[0], 404)              # payroll does not read it
+        theirs = self.opened("exit_dues", who=PAY, token="press-0003", last_working_day=date(2026, 12, 4))
+        self.assertEqual(self.refused(self.start, cid=theirs["case_id"]),
+                         (403, "the person a case is about does not start the Case Room on it"))
+        handed = self.opened("exit_dues", who=OTHER, token="press-0004", last_working_day=date(2026, 12, 4))
+        self.db.collection("cases").document(handed["case_id"]).update({"source": "casework"})
+        self.assertEqual(self.refused(self.start, cid=handed["case_id"])[0], 409)     # the Case Room's own hand-over
+        cases.set_status(self.db, self.cid, "acme", PAY, ["payroll"], "closed")
+        self.assertEqual(self.refused(self.start)[0], 409)
+        self.assertEqual(self.files(), {})
+        self.assertEqual(self.pub.sent, [])
+        self.assertEqual(self.refused(casework_desk.start, self.db, "zeta", PAY, ["payroll"], self.cid,
+                                      {**FACTS, "proposed": []}, ON, session=self.pub)[0], 404)   # another company's
+
+    def test_every_fact_the_case_needs(self):
+        for drop, named in (("monthly_wage", "monthly_wage is needed"), ("ack_date", "ack_date is needed"),
+                            ("state", "state is needed"), ("confirmed", "confirmed is needed")):
+            facts = {k: v for k, v in FACTS.items() if k != drop}
+            status, why = self.refused(self.start, facts={**facts, "proposed": []})
+            self.assertEqual((status, why), (422, named), drop)
+        status, why = self.refused(self.start, facts={**FACTS, "fixed_term": True, "proposed": []})
+        self.assertEqual((status, why), (422, "term_expired is needed"))
+        status, why = self.refused(self.start, facts={**FACTS, "event": "dismissal", "proposed": []})
+        self.assertEqual((status, why), (422, "ack_date is a resignation's only"))
+        self.assertEqual(self.refused(self.start, facts={**FACTS, "monthly_wage": True, "proposed": []})[0], 422)
+        self.assertEqual(casework_desk.facts_of({**FACTS, "state": " karnataka ", "ack_date": date(2026, 10, 5),
+                                                 "term_expired": None}),
+                         {**FACTS, "proposed": []})                          # the calendar's spelling, dates as text
+        self.assertEqual(self.refused(casework_desk.facts_of, {**FACTS, "state": "Atlantis"})[0], 422)
+        self.assertEqual(self.files(), {})
+
+    def test_the_sign_off_by_the_boards_own_rule(self):
+        self.start()
+        self.assertEqual(self.refused(self.sign, PAY2), (409, "the case is not waiting for a sign-off"))
+        self.asks()
+        self.assertEqual(self.refused(self.sign, PAY, acknowledged=[BLOCKING["id"]]),          # four eyes
+                         (403, "the person who opened the case cannot sign it: a second person signs"))
+        self.assertEqual(self.refused(self.sign, PAY2),                                        # unacknowledged
+                         (422, "approve stays disabled until every blocking finding is acknowledged: "
+                               "advocate:deductions_cap_fifty_per_cent"))
+        self.assertEqual(self.refused(self.sign, PAY2, "reject"), (422, "a rejection gives its reason"))
+        self.assertEqual(self.refused(self.sign, PAY2, "reject", "   "), (422, "a rejection gives its reason"))
+        self.assertEqual(self.refused(self.sign, PAY2, acknowledged=[BLOCKING["id"], "advocate:made_up"]),
+                         (422, "not a blocking finding of this sign-off: advocate:made_up"))
+        self.assertEqual(self.refused(self.sign, HR, acknowledged=[BLOCKING["id"]]),
+                         (403, "a sign-off is a payroll person's"))
+        self.assertEqual(self.refused(self.sign, PAY2, acknowledged=[BLOCKING["id"]], doc={"casework": "off"})[0], 409)
+        self.assertEqual((self.files()[self.cid]["seats"]["sign_off"], self.pub.sent[1:]), ([], []))  # none was kept
+        kept = self.sign(PAY2, acknowledged=[BLOCKING["id"]])
+        self.assertEqual(kept, {"email": PAY2, "tenant": "acme", "roles": ["payroll"], "decision": "approve",
+                                "reason": "", "acknowledged": [BLOCKING["id"]],
+                                "answered_at": "2026-09-28T14:30:00+05:30"})              # India's time
+        self.assertEqual(self.files()[self.cid]["seats"]["sign_off"], [kept])
+        self.assertEqual(self.pub.sent[1:], [{"tenant": "acme", "case_id": self.cid, "action": "resume"}])
+        self.assertEqual(self.events[-1]["meta"], {"status": "open", "by": "queue", "casework": "approved"})
+        # Pressed again: the same answer, kept once, and the resume sent again.
+        self.assertEqual(self.sign(PAY2, acknowledged=[BLOCKING["id"]]), kept)
+        self.assertEqual((len(self.files()[self.cid]["seats"]["sign_off"]), len(self.pub.sent)), (1, 3))
+        # Another person's answer while one waits for the Case Room: refused, and the waiting one sent again.
+        self.assertEqual(self.refused(self.sign, PAY3, "reject", "the wages are wrong")[0], 409)
+        self.assertEqual((len(self.files()[self.cid]["seats"]["sign_off"]), len(self.pub.sent)), (1, 4))
+        # The board took it and refused it (the worker says so): a new answer may be given.
+        self.asks(used=1, refused="a reason the board gave")
+        kept = self.sign(PAY3, "reject", "  the wages are wrong ")
+        self.assertEqual((kept["decision"], kept["reason"], kept["acknowledged"]), ("reject", "the wages are wrong", []))
+        self.assertEqual(len(self.files()[self.cid]["seats"]["sign_off"]), 2)
+        self.assertEqual(self.events[-1]["meta"]["casework"], "rejected")
+        self.assertNotIn("@", json.dumps([e["actor"] for e in self.events]))
+        self.assertEqual([(r["action"], r["outcome"], r["decision"]) for r in self.rows if r["action"] == "sign"],
+                         [("sign", "signed", "approve"), ("sign", "again", "approve"), ("sign", "another", None),
+                          ("sign", "signed", "reject")])
+        self.assertNotIn("wages are wrong", json.dumps(self.rows))                    # a reason is never logged
+
+    def test_what_each_reader_sees(self):
+        before = self.view(PAY)
+        self.assertEqual((before["started"], before["can_start"], before["seat"], before["switch"]),
+                         (False, True, None, "on"))
+        self.assertFalse(self.view(PAY, doc={"casework": "shadow"})["can_start"])
+        self.assertFalse(self.view(HR)["can_start"])                                  # people_ops reads, never starts
+        self.assertEqual(self.refused(self.view, ME), (403, "the Case Room's side of a case is the payroll queue's"))
+        self.start()
+        self.asks(refused="a reason the board gave")
+        mine, theirs, hr = self.view(PAY), self.view(PAY2), self.view(HR)
+        self.assertEqual((mine["opened_by_you"], mine["can_sign"], mine["can_start"]), (True, False, False))
+        self.assertEqual((theirs["opened_by"], theirs["opened_by_you"], theirs["can_sign"]), (PAY, False, True))
+        self.assertEqual((hr["can_sign"], hr["seat"]["statement"]), (False, "Full and final settlement."))
+        self.assertEqual(theirs["facts"], FACTS)                                       # the facts the opener confirmed
+        self.assertEqual(theirs["seat"], {**{k: REQUEST[k] for k in casework_desk.SHOWN},
+                                          "refused": "a reason the board gave"})
+        self.assertEqual((theirs["email"], theirs["tenant"], theirs["pending"]), (PAY2, "acme", False))
+        self.sign(PAY2, acknowledged=[BLOCKING["id"]])
+        self.assertEqual((self.view(PAY3)["pending"], self.view(PAY3)["can_sign"]), (True, False))   # one waits
+
+    def test_the_plan_review_is_the_openers_alone(self):
+        self.start()
+        self.assertEqual(self.refused(self.review, PAY), (409, "the case is not waiting for a plan review"))
+        self.wait_at("plan_review", "initiator", PLAN)
+        self.assertEqual(self.refused(self.review, PAY2),
+                         (403, "a departing plan is approved by the person who opened the case"))
+        self.assertEqual(self.refused(self.review, HR)[0], 403)              # People Ops reads it, and never reviews it
+        self.assertEqual(self.refused(self.review, ME), (403, "the person a case is about does not review its plan"))
+        self.assertEqual(self.refused(self.review, GRC)[0], 404)             # a legal reviewer reads no payroll case
+        self.assertEqual(self.refused(self.review, PAY, "reject"), (422, "a rejection gives its reason"))
+        self.assertEqual(self.refused(self.review, PAY, doc={"casework": "off"})[0], 409)
+        self.assertEqual((self.files()[self.cid]["seats"].get("plan_review"), self.pub.sent[1:]), (None, []))
+        kept = self.review(PAY)
+        self.assertEqual(kept, {"email": PAY, "tenant": "acme", "roles": ["payroll"], "decision": "approve", "reason": "",
+                                "answered_at": "2026-09-28T14:30:00+05:30"})
+        self.assertEqual(self.files()[self.cid]["seats"], {"sign_off": [], "plan_review": [kept]})   # its own list
+        self.assertEqual(self.pub.sent[1:], [{"tenant": "acme", "case_id": self.cid, "action": "resume"}])
+        self.assertEqual(self.events[-1]["meta"], {"status": "open", "by": "queue", "casework": "plan_approved"})
+        # Pressed again: kept once, the resume sent again. Another answer while it waits: refused, and sent again.
+        self.assertEqual(self.review(PAY), kept)
+        self.assertEqual(self.refused(self.review, PAY, "reject", "the template will do")[0], 409)
+        self.assertEqual((len(self.files()[self.cid]["seats"]["plan_review"]), len(self.pub.sent)), (1, 4))
+        # The board took it and refused it (the worker says so): a new answer may be given.
+        self.wait_at("plan_review", "initiator", PLAN, used=1, refused="a reason the board gave")
+        kept = self.review(PAY, "reject", " the template will do ")
+        self.assertEqual((kept["decision"], kept["reason"]), ("reject", "the template will do"))
+        self.assertEqual(self.events[-1]["meta"]["casework"], "plan_rejected")
+        self.assertEqual([(r["action"], r["outcome"], r["decision"]) for r in self.rows if r["action"] == "review"],
+                         [("review", "reviewed", "approve"), ("review", "again", "approve"), ("review", "another", None),
+                          ("review", "reviewed", "reject")])
+        self.assertNotIn("template will do", json.dumps(self.rows))                 # a reason is never logged
+        self.assertNotIn("@", json.dumps([e["actor"] for e in self.events]))
+
+    def test_what_the_payroll_queue_sees_at_the_plan_review(self):
+        self.start()
+        self.wait_at("plan_review", "initiator", PLAN, refused="a rejection gives its reason")
+        mine, theirs, hr = self.view(PAY), self.view(PAY2), self.view(HR)
+        self.assertEqual(mine["plan"], {**{k: PLAN[k] for k in casework_desk.PLAN_SHOWN},
+                                        "refused": "a rejection gives its reason"})
+        self.assertEqual(set(mine["plan"]), {"asks", "decisions", "due_by", "departures", "refused"})  # not the steps
+        self.assertEqual((mine["can_review"], theirs["can_review"], hr["can_review"]), (True, False, False))
+        self.assertEqual((theirs["plan"], mine["seat"], mine["can_sign"], mine["pending"]), (mine["plan"], None, False,
+                                                                                             False))
+        self.assertFalse(self.view(PAY, doc={"casework": "off"})["can_review"])
+        self.review(PAY)
+        self.assertEqual((self.view(PAY)["pending"], self.view(PAY)["can_review"]), (True, False))
+
+    def test_a_ruling_by_a_legal_reviewer_of_the_company(self):
+        self.start()
+        self.assertEqual(self.refused(self.rule, GRC), (409, "the case is not waiting for a ruling"))
+        self.wait_at("legal", "legal_reviewer", POINT)
+        self.assertEqual(self.refused(self.rule, PAY), (403, "a legal decision is a grc_member's"))
+        self.assertEqual(self.refused(self.rule, HR)[0], 403)
+        self.assertEqual(self.refused(self.rule, GRC, reading="made_up"),
+                         (422, "the legal reviewer chooses one of the point's readings: deemed, five_completed"))
+        self.assertEqual(self.refused(self.rule, GRC, reason="  "), (422, "a legal decision gives its reason"))
+        self.assertEqual(self.refused(self.rule, GRC, point="gratuity_forfeiture"),       # the page showed another point
+                         (409, "the point waiting for a ruling has changed since the page was loaded"))
+        self.assertEqual(self.refused(self.rule, GRC, doc={"casework": "off"})[0], 409)
+        self.assertEqual(self.refused(self.rule, GRC, cid="f" * 32), (404, "no such case"))
+        grievance = self.opened("grievance", token="press-0002")["case_id"]
+        self.assertEqual(self.refused(self.rule, GRC, cid=grievance), (404, "no such case"))   # nothing of its kind told
+        self.assertEqual(self.refused(casework_desk.rule, self.db, "zeta", GRC, ["grc_member"], self.cid, POINT["point"],
+                                      "deemed", "a reason", ON, session=self.pub)[0], 404)     # another company's
+        self.assertEqual((self.files()[self.cid]["seats"].get("legal"), self.pub.sent[1:]), (None, []))
+        kept = self.rule(GRC, reason="  the fifth year is deemed ")
+        self.assertEqual(kept, {"email": GRC, "tenant": "acme", "roles": ["employee", "grc_member"], "decision": "decide",
+                                "point": "gratuity_deemed_fifth_year", "reading": "deemed",
+                                "reason": "the fifth year is deemed", "answered_at": "2026-09-28T14:30:00+05:30"})
+        self.assertEqual(self.files()[self.cid]["seats"]["legal"], [kept])
+        self.assertEqual(self.pub.sent[1:], [{"tenant": "acme", "case_id": self.cid, "action": "resume"}])
+        self.assertEqual(self.events[-1]["meta"], {"status": "open", "by": "legal_reviewer", "casework": "ruled"})
+        self.assertNotIn("@", json.dumps(self.events[-1]["actor"]))
+        self.assertEqual(self.rule(GRC), kept)                                       # again: kept once, sent again
+        self.assertEqual(self.refused(self.rule, GRC2, "five_completed", "four years are not five")[0], 409)
+        self.assertEqual((len(self.files()[self.cid]["seats"]["legal"]), len(self.pub.sent)), (1, 4))
+        # The board took it and asks about the case's next contested point: a page still on the first one is refused.
+        self.wait_at("legal", "legal_reviewer", {**POINT, "point": "expiry_not_in_s17_2",
+                                                 "candidates": [{"id": "two_days"}, {"id": "next_wage_day"}]}, used=1)
+        self.assertEqual(self.refused(self.rule, GRC2, "five_completed", "four years are not five")[0], 409)
+        kept = self.rule(GRC2, "two_days", "within two working days of the term's end", point="expiry_not_in_s17_2")
+        self.assertEqual([(a["point"], a["email"]) for a in self.files()[self.cid]["seats"]["legal"]],
+                         [("gratuity_deemed_fifth_year", GRC), ("expiry_not_in_s17_2", GRC2)])
+        self.assertEqual([(r["action"], r["outcome"], r["decision"]) for r in self.rows if r["action"] == "rule"],
+                         [("rule", "ruled", "decide"), ("rule", "again", "decide"), ("rule", "another", None),
+                          ("rule", "ruled", "decide")])
+        for never in ("deemed", "two_days", "fifth year", "working days", "@"):    # no reading, reason or name
+            self.assertNotIn(never, json.dumps(self.rows))
+
+    def test_the_person_a_case_is_about_never_rules_on_it(self):
+        theirs = self.exit_case(GRC, "press-0005")                  # a legal reviewer who is the leaver
+        self.wait_at("legal", "legal_reviewer", POINT, cid=theirs)
+        self.assertEqual(self.refused(self.rule, GRC, cid=theirs),
+                         (403, "the person a case is about does not rule on it"))
+        self.assertEqual(self.rulings(GRC)["rulings"], [])                         # nor is it in their list
+        self.assertEqual([r["case_id"] for r in self.rulings(GRC2)["rulings"]], [theirs])
+        self.assertEqual(self.files()[theirs]["seats"], {"sign_off": []})
+
+    def test_a_legal_reviewer_lists_the_points_waiting_for_a_ruling(self):
+        self.assertEqual(self.refused(self.rulings, PAY),
+                         (403, "the Case Room's rulings are its legal reviewers', the company's grc_members"))
+        self.assertEqual(self.refused(self.rulings, HR)[0], 403)
+        self.assertEqual(self.rulings(GRC), {"email": GRC, "tenant": "acme", "switch": "on", "rulings": [],
+                                             "more": False})
+        self.start()
+        self.asks()                                                  # the sign-off waits: no point is the GRC's yet
+        self.assertEqual(self.rulings(GRC)["rulings"], [])
+        due = {**POINT, "due_by": "2027-01-03"}
+        self.wait_at("legal", "legal_reviewer", due, refused="a legal decision gives its reason")
+        [r] = self.rulings(GRC)["rulings"]
+        self.assertEqual(r, {"case_id": self.cid, **{k: {**due, "case": self.cid}[k] for k in casework_desk.RULING_SHOWN},
+                             "refused": "a legal decision gives its reason", "pending": False, "can_rule": True})
+        for never in ("Full and final", "52000", "Karnataka", "my words", PAY, ME, '"case": '):   # the point alone
+            self.assertNotIn(never, json.dumps(self.rulings(GRC)))
+        # The earliest due first, a point no clock waits for last.
+        sooner, clockless = self.exit_case(OTHER, "press-0006"), self.exit_case(OTHER, "press-0007")
+        self.wait_at("legal", "legal_reviewer", {**POINT, "due_by": "2026-12-20"}, cid=sooner)
+        self.wait_at("legal", "legal_reviewer", POINT, cid=clockless)
+        self.assertEqual([r["case_id"] for r in self.rulings(GRC)["rulings"]], [sooner, self.cid, clockless])
+        # Not listed: another company's case file, a case file with no queue record (an eval case an operator wrote), and
+        # a case file on a case the Case Room does not carry.
+        waits = {"legal": {"seat": "legal_reviewer", "request": POINT, "used": 0, "refused": None}}
+        grievance = self.opened("grievance", token="press-0008")["case_id"]
+        for cid, tenant in (("e" * 32, "zeta"), ("ff-acme-under-five-years", "acme"), ("d" * 32, "acme"),
+                            (grievance, "acme")):
+            self.db.collection("casework").document(cid).set({"id": cid, "tenant": tenant, "asks": waits})
+        self.assertEqual(len(self.rulings(GRC)["rulings"]), 3)
+        self.assertIn(("casework", (("tenant", "==", "acme"), ("asks.legal.seat", "==", "legal_reviewer")), ()),
+                      self.db.queries)                         # two equality filters: no index of their own
+        # A ruling sent stays listed, pending, until the Case Room takes it up; with the switch off none is taken.
+        self.rule(GRC)
+        r = next(r for r in self.rulings(GRC)["rulings"] if r["case_id"] == self.cid)
+        self.assertEqual((r["pending"], r["can_rule"]), (True, False))
+        off = self.rulings(GRC, doc={"casework": "off"})
+        self.assertEqual((off["switch"], [r["can_rule"] for r in off["rulings"]]), ("off", [False, False, False]))
+
+    # -------------------------------------------------------------- what is proposed, and a fact given later
+    def waits(self, facts, opener=PAY, stage="needs_fact"):
+        """A case an operator opened with a fact missing, as the casework worker leaves it: its case file, written as
+        the operator writes one, and its queue record's stage."""
+        self.db.collection("casework").document(self.cid).set(
+            {"id": self.cid, "tenant": "acme", "opened_by": {"email": opener, "roles": ["payroll"], "tenant": "acme"},
+             "facts": facts, "said": [], "seats": {"sign_off": []}, "source": "operator"})
+        self.db.collection("cases").document(self.cid).update({"casework": {"stage": stage, "mode": "on"}})
+
+    def supply(self, who, given, doc=ON):
+        return casework_desk.supply(self.db, "acme", who, self.roles(who), self.cid, given, doc, now=T0,
+                                    session=self.pub)
+
+    def test_what_is_proposed_goes_into_the_case_file_as_the_board_reads_it(self):
+        facts = casework_desk.facts_of(FACTS, PROPOSED)
+        self.assertEqual(facts["proposed"], [
+            {"kind": "deduction", "head": "notice_pay", "amount": 24000, "by": "initiator"},
+            {"kind": "hold_until_clearance", "by": "initiator"},
+            {"kind": "set_off_leave", "days": 20, "by": "employee"},
+            {"kind": "stated_cap", "value": 100, "clause": "LV-07", "arg": "cap", "by": "manager"}])
+        # Each kind in the shape the case set gives it (evals/ff_cases.jsonl), which the board reads.
+        shapes = {p["kind"]: sorted(p) for line in (KIT / "evals" / "ff_cases.jsonl").read_text(encoding="utf-8")
+                  .splitlines() if line.strip() for p in json.loads(line)["facts"].get("proposed") or ()}
+        self.assertEqual({p["kind"]: sorted(p) for p in facts["proposed"]}, shapes)
+        self.assertEqual(ff_case.sheet(facts), ff_case.sheet(FACTS))           # never in the fact sheet
+        file = self.start(facts=facts)
+        self.assertEqual(file["facts"], facts)
+        self.assertEqual((ff_case.fact(file["facts"], "proposed_deductions"), ff_case.unconfirmed(file["facts"])),
+                         (24000, []))                                         # the cap's total; no fact wanting
+        seen = self.view(PAY2)
+        self.assertEqual((seen["proposed"], seen["facts"]), (facts["proposed"], FACTS))
+        self.start(facts=facts)                                                # the same press again
+        self.assertEqual(len(self.pub.sent), 1)
+        self.assertEqual(self.refused(self.start, facts=casework_desk.facts_of(FACTS, PROPOSED[:1]))[0], 409)
+        self.assertNotIn("24000", json.dumps(self.rows))                      # no figure in a row
+
+    def test_what_may_be_proposed(self):
+        advance = {"kind": "deduction", "head": "advance", "amount": 5000}
+        for proposed, why in (([advance, {**advance, "amount": 6000}], "one deduction a head: advance is proposed twice"),
+                              ([{"kind": "hold_until_clearance"}] * 2, "hold_until_clearance is proposed once at most"),
+                              ([{**advance, "amount": 0}], "a deduction's amount is a whole number above 0"),
+                              ([{"kind": "set_off_leave", "days": True}],
+                               "a set_off_leave's days is a whole number above 0"),
+                              ([{"kind": "stated_cap"}], "a stated_cap's value is a whole number above 0"),
+                              ([{**advance, "head": "salary"}], "a deduction's head is one of notice_pay, damage, "
+                                                                "advance, joining_bonus, training_bond: "),
+                              ([{"kind": "gift"}], "a proposal is one of deduction, hold_until_clearance, "
+                                                   "set_off_leave, stated_cap: ")):
+            status, detail = self.refused(self.start, facts=casework_desk.facts_of(FACTS, proposed))
+            self.assertEqual(status, 422, proposed)
+            self.assertTrue(detail.startswith(why), (proposed, detail))
+        dismissed = {**{k: v for k, v in FACTS.items() if k != "ack_date"}, "event": "dismissal"}
+        self.assertEqual(self.refused(self.start, facts=casework_desk.facts_of(dismissed, [{"kind": "set_off_leave",
+                                                                                            "days": 20}])),
+                         (422, "set_off_leave is a resignation's only: leave is set off against a notice period"))
+        mine = {**FACTS, "proposed": [{"kind": "set_off_leave", "days": 20, "by": "initiator"}]}
+        self.assertEqual(self.refused(self.start, facts=mine), (422, "a set_off_leave is recorded as the employee's"))
+        self.assertEqual((self.files(), self.pub.sent), ({}, []))
+        self.start(facts=casework_desk.facts_of(dismissed, [advance, {**advance, "head": "damage"}]))   # two heads
+
+    def test_a_fact_the_case_waits_for_is_given_by_its_opener(self):
+        lacking = {**{k: v for k, v in FACTS.items() if k != "monthly_wage"}, "proposed": []}
+        self.waits(lacking)
+        mine, theirs, hr = self.view(PAY), self.view(PAY2), self.view(HR)
+        self.assertEqual((mine["asked"], mine["can_supply"], mine["pending"]), (["monthly_wage"], True, False))
+        self.assertEqual((theirs["asked"], theirs["can_supply"], hr["can_supply"]), (["monthly_wage"], False, False))
+        self.assertEqual(self.refused(self.supply, PAY2, {"monthly_wage": 52000}),
+                         (403, "the facts a case waits for are given by the person who opened it"))
+        self.assertEqual(self.refused(self.supply, HR, {"monthly_wage": 52000})[0], 403)
+        self.assertEqual(self.refused(self.supply, ME, {"monthly_wage": 52000})[0], 403)     # the leaver
+        for given in ({}, {"monthly_wage": 52000, "grade": "E4"}, {"leave_balance": 10}, {"basic_pay": 26000}):
+            self.assertEqual(self.refused(self.supply, PAY, given),
+                             (422, "the Case Room asks for monthly_wage, and no other fact"), given)
+        self.assertEqual(self.refused(self.supply, PAY, {"monthly_wage": "52,000"}),
+                         (422, "fact monthly_wage is a whole number, not '52,000'"))
+        self.assertEqual(self.refused(self.supply, PAY, {"monthly_wage": 52000}, doc={"casework": "off"})[0], 409)
+        self.assertEqual((self.files()[self.cid]["facts"], self.pub.sent, self.actions()), (lacking, [], ["case.open"]))
+        got = self.supply(PAY, {"monthly_wage": 52000})
+        self.assertEqual(got, {**lacking, "monthly_wage": 52000})
+        self.assertEqual(self.files()[self.cid]["facts"], got)
+        self.assertEqual(self.pub.sent, [{"tenant": "acme", "case_id": self.cid, "action": "resume"}])
+        self.assertEqual(self.events[-1]["meta"], {"status": "open", "by": "queue", "casework": "supplied"})
+        after = self.view(PAY)
+        self.assertEqual((after["asked"], after["can_supply"], after["pending"]), ([], False, True))
+        # Pressed again: the resume sent again, nothing written; other facts are a correction, a new case.
+        self.assertEqual(self.supply(PAY, {"monthly_wage": 52000}), got)
+        self.assertEqual(self.refused(self.supply, PAY, {"monthly_wage": 53000})[0], 409)
+        self.assertEqual((len(self.pub.sent), self.actions()), (3, ["case.open", "case.update"]))
+        # Once the worker has taken them up the case no longer waits for a fact.
+        self.db.collection("cases").document(self.cid).update({"casework": {"stage": "awaiting_sign_off"}})
+        self.assertEqual(self.refused(self.supply, PAY, {"monthly_wage": 52000}),
+                         (409, "the case is not waiting for a fact"))
+        self.assertEqual([(r["action"], r["outcome"]) for r in self.rows],
+                         [("supply", "supplied"), ("supply", "again"), ("supply", "another")])
+        self.assertNotIn("52000", json.dumps(self.rows))
+        self.assertNotIn("@", json.dumps(self.rows + [e["actor"] for e in self.events]))
+
+    def test_a_supply_that_did_not_go_out_is_sent_by_the_next_press(self):
+        self.waits({**{k: v for k, v in FACTS.items() if k != "ack_date"}, "proposed": []})
+        self.pub.status = 500
+        self.assertEqual(self.refused(self.supply, PAY, {"ack_date": "2026-10-05"})[0], 503)
+        self.assertEqual(self.files()[self.cid]["facts"]["ack_date"], "2026-10-05")     # kept
+        self.pub.status = 200
+        self.supply(PAY, {"ack_date": "2026-10-05"})
+        self.assertEqual(self.pub.sent, [{"tenant": "acme", "case_id": self.cid, "action": "resume"}])
+        self.assertEqual([(r["action"], r["outcome"]) for r in self.rows],
+                         [("supply", "publish_failed"), ("supply", "again")])
+
+    def test_the_months_come_with_the_years(self):
+        self.waits({**{k: v for k, v in FACTS.items() if k not in ("service_years", "service_months")}, "proposed": []})
+        self.assertEqual(self.view(PAY)["asked"], ["service_months", "service_years"])
+        self.assertEqual(self.refused(self.supply, PAY, {"service_years": 7})[0], 422)
+        self.supply(PAY, {"service_years": 7, "service_months": 8})
+        self.assertEqual({k: self.files()[self.cid]["facts"][k] for k in ("service_years", "service_months")},
+                         {"service_years": 7, "service_months": 8})
+
+    def test_no_fact_is_given_to_a_case_that_does_not_wait_for_one(self):
+        self.start()                                                           # a Desk start lacks no fact
+        self.db.collection("cases").document(self.cid).update({"casework": {"stage": "needs_fact"}})
+        self.assertEqual(self.view(PAY)["asked"], [])
+        self.assertEqual(self.refused(self.supply, PAY, {"monthly_wage": 53000})[0], 409)   # a correction: a new case
+        other = self.opened("exit_dues", who=OTHER, token="press-0002", last_working_day=date(2026, 12, 4))
+        self.assertEqual(self.refused(casework_desk.supply, self.db, "acme", PAY, ["payroll"], other["case_id"],
+                                      {"monthly_wage": 52000}, ON, session=self.pub),
+                         (409, "the Case Room has not started this case"))
+
+
 class LawTests(unittest.TestCase):
     def corpus(self, name):
         return (KIT / "evals" / "corpus" / "acme" / name).read_text(encoding="utf-8").split("\n")
@@ -1452,6 +1975,191 @@ class ChatServiceTests(unittest.TestCase):
                 self.assertEqual(call("GET", "/v1/cases", ME).status_code, 501)
         self.assertEqual([e["action"] for e in events], ["case.open", "case.update", "case.open"])
         self.assertNotIn("@", json.dumps([e["actor"] for e in events]))
+
+    def test_the_case_room_routes(self):
+        """The Case Room's two human steps through the real routes: the person is the verified one, never a field."""
+        db, events, pub = FakeDB(), [], Published()
+        people = {ME: "acme", PAY: "acme", PAY2: "acme", HR: "acme"}
+        for e, t in people.items():
+            db.collection("tenants").document(t).collection("members").document(e).set({"email": e})
+        for e, held in ((PAY, ["payroll"]), (PAY2, ["payroll"]), (HR, ["people_ops"])):
+            roles.role_ref(db, "acme", e).set({"roles": held})
+        with patch.object(cases, "_fs", lambda: FS), patch.object(audit_log, "storage", _storage(events)), \
+                patch.object(audit_log, "_bucket", None), patch.object(casework_desk, "_session", lambda: pub), \
+                patch.object(casework_desk.log, "info", lambda line: None), \
+                patch.dict(os.environ, {"AUDIT_BUCKET": "documind-ai-YOUR-ID-audit",
+                                        "GOOGLE_CLOUD_PROJECT": "documind-ai-YOUR-ID"}), \
+                self.lane(people, {"acme": {"casework": "on"}}, db=db, queues={"acme": queues_file("acme")}) as client:
+            def call(method, path, who, body=None):
+                return client.request(method, path, json=body, headers={"x-test-email": who} if who else {})
+
+            d = call("POST", "/v1/cases", ME, {"case_type": "exit_dues", "summary": "my last day was 4 December",
+                                               "last_working_day": "2026-12-04"}).json()
+            cid = d["case_id"]
+            self.assertEqual(call("POST", f"/v1/cases/{cid}/confirm", ME, {"token": "press-0001"}).status_code, 200)
+            self.assertEqual(call("GET", "/v1/cases", PAY).json()["casework"], "on")    # the payroll queue's readers
+            self.assertIsNone(call("GET", "/v1/cases", ME).json()["casework"])
+            self.assertTrue(call("GET", f"/v1/cases/{cid}/casework", PAY).json()["can_start"])
+            path = f"/v1/cases/{cid}/casework"
+            for body in ({"facts": FACTS, "opened_by": {"email": PAY2}},           # who opens it is never a field
+                         {"facts": {**FACTS, "basic_pay": 30000}},               # nor a fact the Desk does not ask
+                         {"facts": {k: v for k, v in FACTS.items() if k != "monthly_wage"}},
+                         {"facts": {**FACTS, "event": "walked_out"}},
+                         {"facts": {**FACTS, "proposed": PROPOSED}},              # a proposal is never a fact
+                         {"facts": FACTS, "proposed": [{**PROPOSED[0], "by": "manager"}]},   # nor who proposed it
+                         {"facts": FACTS, "proposed": [{**PROPOSED[0], "head": "salary"}]},
+                         {"facts": FACTS, "proposed": [{**PROPOSED[0], "amount": -5}]},
+                         {"facts": FACTS, "proposed": [{"kind": "stated_cap", "value": 100, "clause": "NP-03"}]},
+                         {"facts": FACTS, "proposed": [{"kind": "gift"}]}):
+                self.assertEqual(call("POST", path, PAY, body).status_code, 422, body)
+            self.assertEqual(call("POST", path, PAY, {"facts": {**FACTS, "fixed_term": True}}).json()["detail"],
+                             "term_expired is needed")
+            self.assertEqual(call("POST", path, PAY, {"facts": FACTS, "proposed": PROPOSED[:1] * 2}).json()["detail"],
+                             "one deduction a head: notice_pay is proposed twice")
+            self.assertEqual(call("POST", path, HR, {"facts": FACTS}).status_code, 403)
+            self.assertEqual(db.cases()[cid].get("casework"), None)
+            started = call("POST", path, PAY, {"facts": FACTS, "proposed": PROPOSED})
+            self.assertEqual(started.status_code, 200, started.text)
+            self.assertEqual((started.json()["started"], started.json()["opened_by_you"]), (True, True))
+            self.assertEqual(started.json()["proposed"], casework_desk.proposals_of(PROPOSED))
+            self.assertEqual(pub.sent, [{"tenant": "acme", "case_id": cid, "action": "open"}])
+            self.assertEqual(db.docs[f"casework/{cid}"]["opened_by"], {"email": PAY, "roles": ["payroll"],
+                                                                       "tenant": "acme"})
+            self.assertEqual(db.docs[f"casework/{cid}"]["facts"], casework_desk.facts_of(FACTS, PROPOSED))
+            self.assertEqual(call("GET", "/v1/cases", ME).json()["mine"][0]["casework"]["stage"], "queued")
+            # The board waits at the sign-off: the casework worker writes what it asks into the case file.
+            db.collection("casework").document(cid).update({"asks": {"sign_off": {
+                "seat": "payroll_approver", "request": {**REQUEST, "case": cid}, "used": 0, "refused": None}}})
+            sign = f"/v1/cases/{cid}/casework/sign"
+            ack = {"decision": "approve", "acknowledged": [BLOCKING["id"]]}
+            self.assertEqual(call("POST", sign, PAY, ack).status_code, 403)                  # the opener: four eyes
+            self.assertEqual(call("POST", sign, PAY2, {"decision": "approve"}).status_code, 422)   # unacknowledged
+            self.assertEqual(call("POST", sign, PAY2, {"decision": "reject"}).status_code, 422)    # no reason
+            self.assertEqual(call("POST", sign, PAY2, {**ack, "email": PAY2}).status_code, 422)    # no such field
+            self.assertEqual(call("POST", sign, HR, ack).status_code, 403)
+            self.assertEqual(call("GET", path, ME).status_code, 403)                     # the leaver: progress only
+            signed = call("POST", sign, PAY2, ack)
+            self.assertEqual(signed.status_code, 200, signed.text)
+            self.assertEqual((signed.json()["pending"], signed.json()["can_sign"]), (True, False))
+            self.assertEqual(pub.sent[1:], [{"tenant": "acme", "case_id": cid, "action": "resume"}])
+            [answer] = db.docs[f"casework/{cid}"]["seats"]["sign_off"]
+            self.assertEqual((answer["email"], answer["decision"], answer["roles"]), (PAY2, "approve", ["payroll"]))
+            with patch.object(self.desk, "PROFILE", "local"):
+                self.assertEqual(call("GET", path, PAY).status_code, 501)
+        self.assertEqual([e["action"] for e in events], ["case.open", "case.update", "case.update"])
+        self.assertNotIn("@", json.dumps([e["actor"] for e in events]))
+
+    def test_the_plan_review_and_the_ruling_through_the_routes(self):
+        """The Case Room's other two seats through the real routes: the opener reviews a departing plan in the payroll
+        queue, and a legal reviewer, who never reads that queue, rules from a list of their own."""
+        db, events, pub = FakeDB(), [], Published()
+        people = {ME: "acme", PAY: "acme", PAY2: "acme", GRC: "acme"}
+        for e, t in people.items():
+            db.collection("tenants").document(t).collection("members").document(e).set({"email": e})
+        for e, held in ((PAY, ["payroll"]), (PAY2, ["payroll"]), (GRC, ["grc_member"])):
+            roles.role_ref(db, "acme", e).set({"roles": held})
+        resume = {"tenant": "acme", "case_id": None, "action": "resume"}
+        with patch.object(cases, "_fs", lambda: FS), patch.object(audit_log, "storage", _storage(events)), \
+                patch.object(audit_log, "_bucket", None), patch.object(casework_desk, "_session", lambda: pub), \
+                patch.object(casework_desk.log, "info", lambda line: None), \
+                patch.dict(os.environ, {"AUDIT_BUCKET": "documind-ai-YOUR-ID-audit",
+                                        "GOOGLE_CLOUD_PROJECT": "documind-ai-YOUR-ID"}), \
+                self.lane(people, {"acme": {"casework": "on"}}, db=db, queues={"acme": queues_file("acme")}) as client:
+            def call(method, path, who, body=None):
+                return client.request(method, path, json=body, headers={"x-test-email": who} if who else {})
+
+            cid = call("POST", "/v1/cases", ME, {"case_type": "exit_dues", "summary": "my last day was 4 December",
+                                                 "last_working_day": "2026-12-04"}).json()["case_id"]
+            self.assertEqual(call("POST", f"/v1/cases/{cid}/confirm", ME, {"token": "press-0001"}).status_code, 200)
+            self.assertEqual(call("POST", f"/v1/cases/{cid}/casework", PAY, {"facts": FACTS}).status_code, 200)
+            resume["case_id"] = cid
+            # The lead's plan departs from the template: the worker writes the plan review into the case file.
+            db.collection("casework").document(cid).update({"asks": {"plan_review": {
+                "seat": "initiator", "request": {**PLAN, "case": cid}, "used": 0, "refused": None}}})
+            seen = call("GET", f"/v1/cases/{cid}/casework", PAY).json()
+            self.assertEqual((seen["plan"]["departures"], seen["can_review"]), (PLAN["departures"], True))
+            review = f"/v1/cases/{cid}/casework/review"
+            self.assertEqual(call("POST", review, PAY2, {"decision": "approve"}).status_code, 403)     # not the opener
+            self.assertEqual(call("POST", review, PAY, {"decision": "reject"}).status_code, 422)        # no reason
+            self.assertEqual(call("POST", review, PAY, {"decision": "approve", "email": PAY2}).status_code, 422)
+            self.assertEqual(call("POST", review, GRC, {"decision": "approve"}).status_code, 404)
+            reviewed = call("POST", review, PAY, {"decision": "approve"})
+            self.assertEqual(reviewed.status_code, 200, reviewed.text)
+            self.assertEqual((reviewed.json()["pending"], reviewed.json()["can_review"]), (True, False))
+            # After the sign-off and the hand-over, a contested point waits for the legal reviewer.
+            db.collection("casework").document(cid).update({"asks": {"legal": {
+                "seat": "legal_reviewer", "request": {**POINT, "case": cid}, "used": 0, "refused": None}}})
+            self.assertEqual(call("GET", f"/v1/cases/{cid}", GRC).status_code, 404)        # the case stays payroll's
+            self.assertEqual(call("GET", f"/v1/cases/{cid}/casework", GRC).status_code, 404)
+            self.assertEqual(call("GET", "/v1/casework/rulings", PAY).status_code, 403)    # the list is not payroll's
+            listed = call("GET", "/v1/casework/rulings", GRC).json()
+            self.assertEqual((listed["email"], [(r["case_id"], r["point"], r["can_rule"]) for r in listed["rulings"]]),
+                             (GRC, [(cid, POINT["point"], True)]))
+            rule = f"/v1/cases/{cid}/casework/rule"
+            body = {"point": POINT["point"], "reading": "deemed", "reason": "the fifth year is deemed"}
+            for bad in ({**body, "email": PAY}, {**body, "decision": "approve"}, {**body, "reading": "Deemed!"},
+                        {k: v for k, v in body.items() if k != "point"}):               # who rules is never a field
+                self.assertEqual(call("POST", rule, GRC, bad).status_code, 422, bad)
+            self.assertEqual(call("POST", rule, PAY, body).status_code, 403)
+            self.assertEqual(call("POST", rule, GRC, {**body, "reason": ""}).status_code, 422)
+            ruled = call("POST", rule, GRC, body)
+            self.assertEqual(ruled.status_code, 200, ruled.text)
+            self.assertEqual([(r["case_id"], r["pending"], r["can_rule"]) for r in ruled.json()["rulings"]],
+                             [(cid, True, False)])
+            self.assertEqual(pub.sent[1:], [resume, resume])
+            [answer] = db.docs[f"casework/{cid}"]["seats"]["legal"]
+            self.assertEqual((answer["email"], answer["point"], answer["reading"], answer["roles"]),
+                             (GRC, POINT["point"], "deemed", ["grc_member"]))
+        self.assertEqual([(e["action"], e["meta"].get("casework")) for e in events],
+                         [("case.open", None), ("case.update", "started"), ("case.update", "plan_approved"),
+                          ("case.update", "ruled")])
+        self.assertNotIn("@", json.dumps([e["actor"] for e in events]))
+
+    def test_a_fact_given_through_the_route(self):
+        """A case an operator opened without the monthly wage: its opener gives it through the real route, which takes
+        the facts the case asks for and no field or fact else."""
+        db, events, pub = FakeDB(), [], Published()
+        people = {ME: "acme", PAY: "acme", PAY2: "acme"}
+        for e, t in people.items():
+            db.collection("tenants").document(t).collection("members").document(e).set({"email": e})
+        for e in (PAY, PAY2):
+            roles.role_ref(db, "acme", e).set({"roles": ["payroll"]})
+        with patch.object(cases, "_fs", lambda: FS), patch.object(audit_log, "storage", _storage(events)), \
+                patch.object(audit_log, "_bucket", None), patch.object(casework_desk, "_session", lambda: pub), \
+                patch.object(casework_desk.log, "info", lambda line: None), \
+                patch.dict(os.environ, {"AUDIT_BUCKET": "documind-ai-YOUR-ID-audit",
+                                        "GOOGLE_CLOUD_PROJECT": "documind-ai-YOUR-ID"}), \
+                self.lane(people, {"acme": {"casework": "on"}}, db=db, queues={"acme": queues_file("acme")}) as client:
+            def call(method, path, who, body=None):
+                return client.request(method, path, json=body, headers={"x-test-email": who} if who else {})
+
+            d = call("POST", "/v1/cases", ME, {"case_type": "exit_dues", "last_working_day": "2026-12-04"}).json()
+            cid = d["case_id"]
+            self.assertEqual(call("POST", f"/v1/cases/{cid}/confirm", ME, {"token": "press-0001"}).status_code, 200)
+            lacking = {**{k: v for k, v in FACTS.items() if k != "monthly_wage"}, "proposed": []}
+            db.collection("casework").document(cid).set(                     # as an operator writes the case file
+                {"id": cid, "tenant": "acme", "opened_by": {"email": PAY, "roles": ["payroll"], "tenant": "acme"},
+                 "facts": lacking, "said": [], "seats": {"sign_off": []}, "source": "operator"})
+            db.collection("cases").document(cid).update({"casework": {"stage": "needs_fact", "mode": "on"}})
+            path = f"/v1/cases/{cid}/casework/facts"
+            seen = call("GET", f"/v1/cases/{cid}/casework", PAY).json()
+            self.assertEqual((seen["asked"], seen["can_supply"]), (["monthly_wage"], True))
+            for body in ({"facts": {"monthly_wage": 52000}, "opened_by": {"email": PAY2}},   # never a field
+                         {"facts": {"monthly_wage": 52000, "basic_pay": 26000}},          # no fact a line never asks
+                         {"facts": {"monthly_wage": "lots"}}, {"facts": {"monthly_wage": 0}}, {}):
+                self.assertEqual(call("POST", path, PAY, body).status_code, 422, body)
+            self.assertEqual(call("POST", path, PAY, {"facts": {"monthly_wage": 52000, "leave_balance": 10}}).json()
+                             ["detail"], "the Case Room asks for monthly_wage, and no other fact")
+            self.assertEqual(call("POST", path, PAY2, {"facts": {"monthly_wage": 52000}}).status_code, 403)
+            self.assertEqual(call("POST", path, ME, {"facts": {"monthly_wage": 52000}}).status_code, 403)
+            self.assertEqual(pub.sent, [])
+            given = call("POST", path, PAY, {"facts": {"monthly_wage": 52000}})
+            self.assertEqual(given.status_code, 200, given.text)
+            self.assertEqual((given.json()["asked"], given.json()["pending"]), ([], True))
+            self.assertEqual(db.docs[f"casework/{cid}"]["facts"], {**lacking, "monthly_wage": 52000})
+            self.assertEqual(pub.sent, [{"tenant": "acme", "case_id": cid, "action": "resume"}])
+        self.assertEqual([e["action"] for e in events], ["case.open", "case.update"])
+        self.assertEqual(events[-1]["meta"]["casework"], "supplied")
 
 
 if __name__ == "__main__":

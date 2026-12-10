@@ -35,6 +35,26 @@ has it: its stage, how far it has come in counts, why it stopped, and the payrol
 (shared/cases.py's "casework" view). The payroll case it hands over shows the signed settlement: who signed it, what is
 paid now and what waits for a ruling, its clocks and the statement. Both come from the service, shown as text.
 
+The Case Room's human steps (services/chat/casework_desk.py) are in the payroll inbox, on a leaver's exit-dues case,
+and in a list of their own for a legal reviewer. While the company's casework switch is on (GET /v1/cases names it to
+the payroll queue's readers), a payroll person who is not the leaver gets Start the Case Room: every fact the Case Room
+works from, asked in plain words, with the last working day the leaver gave filled in, and what is proposed on the case
+- up to three deductions, a hold until exit clearance, the leave the employee asks to set off, an encashment cap a
+manager stated - each worded with who proposes it, sent to POST /v1/cases/{id}/casework. Who starts it, gives a fact,
+reviews, signs or rules is the signed-in person, never a field. While the Case Room waits for a fact (a case an operator
+opened without one), the payroll queue's readers see which it asks for, and the person who opened the case gets a form
+asking each, sent to POST /v1/cases/{id}/casework/facts. While the Case Room waits at a seat, the payroll queue's
+readers see what it asks (GET /v1/cases/{id}/casework). At the plan review, the steps its plan adds to the approved
+template: the person who started the case approves the plan, or sends it back with a reason and the template runs
+unchanged (POST /v1/cases/{id}/casework/review). At the sign-off, the facts confirmed, what was proposed, the
+statement, its findings and each blocking finding: a payroll person who did not start the case ticks each blocking
+finding, and Approve stays disabled until every one is ticked, or sends the statement back with a reason (POST
+/v1/cases/{id}/casework/sign). The person who started it is told a second person signs; People Ops reads it and does
+not sign; the leaver sees the progress lines alone. A legal reviewer (grc_member) does not read the payroll queue:
+Rulings the Case Room asks for lists the company's contested points waiting for a ruling (GET /v1/casework/rulings),
+each with its question, the readings with their basis, the Bench's votes and evidence and the due date, and nothing of
+the case but its reference. They choose one reading and give their reason (POST /v1/cases/{id}/casework/rule).
+
 Every call goes to the chat service with chat.py's _headers(CHAT_URL): the UI's own ID token for Cloud Run, and the
 person's IAP assertion forwarded, so the service decides who is asking and for which company, never this page. The page
 holds none of shared/desk_law.py's wording: the fixed replies, the clocks and the law a case rests on are shown as the
@@ -94,7 +114,9 @@ STATUS = {"draft": "Not sent yet", "open": "Sent", "acknowledged": "Seen by the 
 # services/casework/worker.STAGES: where the Case Room has a case, in plain words.
 CASEWORK_STAGES = {
     "queued": "Waiting to start", "working": "Being worked out",
-    "awaiting_sign_off": "Waiting for a second payroll person to sign", "drained": "Paused",
+    "awaiting_sign_off": "Waiting for a second payroll person to sign",
+    "awaiting_plan_review": "Waiting for the person who opened it to review the Case Room's plan",
+    "awaiting_ruling": "Handed over to payroll; a contested point waits for a legal ruling", "drained": "Paused",
     "switched_off": "Paused: casework is off for this company",
     "shadow": "Worked out in shadow mode: nothing was handed over",
     "failed": "Could not be worked out: People Ops is told",
@@ -105,6 +127,43 @@ CASEWORK_STAGES = {
     "paused_gate": "Paused for People Ops", "refused": "Refused at the front door"}
 MOVE = {"acknowledged": "Acknowledged (we have seen it)", "in_progress": "In progress", "resolved": "Resolved",
         "closed": "Closed"}
+ACTIVE = ("open", "acknowledged", "in_progress")           # shared/cases.ACTIVE: a case still being worked on
+# The Case Room's start (services/chat/casework_desk.py): what ended the employment (shared/ff_case.EVENTS), the states
+# whose holidays the kit counts (shared/ff_calendar.STATES), and each fact a payroll person confirms, in plain words
+# (shared/ff_case.FACTS: CONFIRMED, then ack_date and term_expired, which a case's kind asks for).
+EXIT_EVENTS = {"resignation": "Resignation", "removal": "Removal from service", "dismissal": "Dismissal from service",
+               "retrenchment": "Retrenchment", "expiry": "The end of a fixed term"}
+STATES = ("Karnataka", "Maharashtra", "Tamil Nadu", "Delhi", "Gujarat", "Uttar Pradesh")
+FACTS = {"event": "What ended the employment", "last_working_day": "Last working day",
+         "ack_date": "The day the resignation was acknowledged in writing (a resignation only)",
+         "grade": "Grade, as the handbook names it (for example E3)", "state": "State the employee works in",
+         "monthly_wage": "Monthly wage last drawn, in whole rupees",
+         "service_years": "Completed years of continuous service",
+         "service_months": "Months of service beyond those years (0 to 11)",
+         "leave_balance": "Earned leave balance on the last working day, in days",
+         "confirmed": "Confirmed in the job (past probation)?",
+         "on_probation": "Still on probation on the last working day?",
+         "managerial": "Employed mainly in a managerial or administrative role?",
+         "fixed_term": "Employed on a fixed term?", "term_expired": "Has the fixed term expired? (a fixed term only)"}
+FLAGS = ("confirmed", "on_probation", "managerial", "fixed_term", "term_expired")
+YES_NO = ("Yes", "No")
+TOPS = {"monthly_wage": 100_000_000, "service_years": 60, "service_months": 11, "leave_balance": 1000}
+KEYS = {"last_working_day": "lwd", "ack_date": "ack"}       # the start form's widget keys, where not the fact's name
+# What may be proposed on a case (shared/ff_case.PROPOSALS): the heads a deduction is for (ff_case.DEDUCTION_HEADS), in
+# plain words, and how many the form offers. The form's words say who proposes each kind, as the case file records it.
+DEDUCTION_HEADS = {"notice_pay": "Pay for the notice not served", "damage": "Damage to or loss of goods in their care",
+                   "advance": "An advance paid to them", "joining_bonus": "A joining bonus",
+                   "training_bond": "A training bond"}
+DEDUCTION_ROWS = 3
+PROPOSE = {"hold": "Hold the settlement until exit clearance is done (you propose it)",
+           "set_off": "Leave the employee asks to set off against the notice period, in days (a resignation only)",
+           "cap": "An encashment cap their manager stated, in days"}
+PROPOSED = {"deduction": "A deduction proposed by the person who started the case",
+            "hold_until_clearance": "A hold until exit clearance, proposed by the person who started the case",
+            "set_off_leave": "Leave the employee asks to set off against the notice",
+            "stated_cap": "An encashment cap a manager stated"}
+PAYROLL = "payroll"                                          # who starts the Case Room on a case, and who signs
+GRC = "grc_member"                                           # who rules on a contested point (commands/case_seats.py)
 # shared/cases.NEXT: the moves a queue may make from each status.
 NEXT = {"open": ("acknowledged", "in_progress", "resolved", "closed"),
         "acknowledged": ("in_progress", "resolved", "closed"),
@@ -151,6 +210,25 @@ IN_PLACE = {
     ("cancel", 409): "This case is closed, so it cannot be withdrawn.",
     ("move", 403): "Only the team this case was sent to can change its status.",
     ("move", 409): "This case cannot move to that status now. Please reload the page to see where it is.",
+    ("casework_start", 403): "Only a payroll person who is not the leaver starts the Case Room on a case.",
+    ("casework_start", 409): "The Case Room already has this case, or it is not switched on for your company. Please "
+                             "reload the page.",
+    ("casework_start", 422): "Please check the facts you entered and try again.",
+    ("supply", 403): "Only the person who opened this case gives the facts it asks for.",
+    ("supply", 409): "This case no longer waits for these facts, or they were given already. Please reload the page.",
+    ("supply", 422): "Please check the facts you entered and try again.",
+    ("sign", 403): "You cannot sign this settlement: a second payroll person, who did not start the case, signs it.",
+    ("sign", 409): "This sign-off has changed since the page was loaded. Please reload the page.",
+    ("sign", 422): "To approve, acknowledge every blocking finding; to send it back, give your reason.",
+    ("review", 403): "Only the person who started this case reviews the Case Room's plan.",
+    ("review", 409): "This plan review has changed since the page was loaded. Please reload the page.",
+    ("review", 422): "To send the plan back, give your reason.",
+    ("rule", 403): "You cannot rule on this point: a legal reviewer of your company rules, never on a case about "
+                   "themselves.",
+    ("rule", 404): "This point could not be found any more. Please reload the page.",
+    ("rule", 409): "This point has changed since the page was loaded, or a ruling on it already waits. Please reload "
+                   "the page.",
+    ("rule", 422): "Choose one of the readings and give your reason.",
 }
 ASK_PROBLEM = {409: "That choice is no longer on offer. Please ask your question again."}
 GONE = {404: "This request was not sent: it could not be found any more.",
@@ -642,9 +720,9 @@ def mine_section(rows) -> None:
             _person_view(c)
 
 
-def inbox_section(rows, email: str, roles) -> None:
+def inbox_section(rows, email: str, roles, tenant_id: str | None = None, switch=None) -> None:
     """Only the cases of the queues the reader's roles read, open ones first as the service lists them; who raised
-    each is shown to that queue alone."""
+    each is shown to that queue alone. switch is the company's casework switch, as GET /v1/cases names it."""
     rows = [c for c in _list(rows) if isinstance(c, dict) and in_my_queue(c, email, roles)]
     st.subheader("Your inbox")
     st.caption("Cases sent to a team you are on. Open cases come first.")
@@ -681,6 +759,7 @@ def inbox_section(rows, email: str, roles) -> None:
                     go = st.form_submit_button("Update")
                 if go:
                     _move(path, to)
+            case_room_steps(c, email, roles, tenant_id, switch)
 
 
 def _move(path: str, to: str) -> None:
@@ -690,6 +769,475 @@ def _move(path: str, to: str) -> None:
         st.rerun()
     else:
         st.error(_problem(status, "move"))
+
+
+# ---------------------------------------------------------------- the Case Room's human steps
+def case_room_steps(case: dict, email: str, roles, tenant_id, switch) -> None:
+    """On a leaver's exit-dues case in the payroll queue: Start the Case Room for a payroll person who is not the leaver,
+    while the switch is on and the Case Room does not have the case yet; and, to the payroll queue's readers, the facts
+    it waits for, or what the plan review or the sign-off asks. Nothing for anyone else, nor on the Case Room's own
+    hand-over. A ruling is not asked here: a legal reviewer reads it under Rulings the Case Room asks for."""
+    path = _case_path(case.get("case_id"), "/casework")
+    if (path is None or case.get("case_type") != "exit_dues" or case.get("queue") != "payroll"
+            or case.get("source") == "casework"):
+        return
+    held = set(_list(roles))
+    cw = case.get("casework") if isinstance(case.get("casework"), dict) else None
+    if cw is None:
+        if (PAYROLL in held and switch == "on" and _word(case.get("status")) in ACTIVE
+                and str(case.get("requester") or "").lower() != email):
+            start_form(case)
+        return
+    if cw.get("stage") == "needs_fact" and held & set(QUEUES["payroll"]["read"]):
+        fact_card(case, email, tenant_id)
+    elif cw.get("stage") == "awaiting_sign_off" and held & set(QUEUES["payroll"]["read"]):
+        sign_off_card(case, email, tenant_id)
+    elif cw.get("stage") == "awaiting_plan_review" and held & set(QUEUES["payroll"]["read"]):
+        plan_review_card(case, email, tenant_id)
+
+
+def _fact_input(name: str, key: str, value=None):
+    """One fact's widget, asked in plain words (FACTS), in its kind's own input: an event or a state chosen, a date,
+    the grade typed, a whole number, a flag answered Yes or No."""
+    label = FACTS[name]
+    if name == "event":
+        return st.selectbox(label, list(EXIT_EVENTS), index=None, format_func=EXIT_EVENTS.get, placeholder="Choose one",
+                            key=key)
+    if name == "state":
+        return st.selectbox(label, list(STATES), index=None, placeholder="Choose one", key=key)
+    if name in ("last_working_day", "ack_date"):
+        return st.date_input(label, value=value, format="DD/MM/YYYY", key=key)
+    if name == "grade":
+        return st.text_input(label, max_chars=16, key=key)
+    if name in FLAGS:
+        return st.radio(label, list(YES_NO), index=None, horizontal=True, key=key)
+    return st.number_input(label, min_value=0, max_value=TOPS[name], value=None, step=1, key=key)
+
+
+def _fact_value(name: str, value):
+    """A fact as the routes take it, or None when it was not given: a flag true or false, a date as YYYY-MM-DD, text
+    without its spaces."""
+    if isinstance(value, str):
+        value = value.strip() or None
+    if value is None:
+        return None
+    if name in FLAGS:
+        return value == "Yes"
+    return value.isoformat() if isinstance(value, date) else value
+
+
+def start_form(case: dict) -> None:
+    """Every fact the Case Room works from, each one asked, and what is proposed on the case; the last working day the
+    leaver gave is filled in."""
+    cid = case["case_id"]
+    with st.expander("Start the Case Room on this case"):
+        st.caption("The Case Room works out the full and final settlement from the facts you confirm here, and a "
+                   "second payroll person signs it before anything reaches payroll. Give every fact: the Case Room "
+                   "never guesses one.")
+        with st.form(f"desk_cw_start_{cid}"):
+            v = {name: _fact_input(name, f"desk_cw_{KEYS.get(name, name)}_{cid}",
+                                   _day(case.get("last_working_day")) if name == "last_working_day" else None)
+                 for name in FACTS}
+            st.markdown("**What is proposed on the case, if anything.** The Case Room never pays or deducts a "
+                        "proposal: each goes to the person who decides it, and the wages are paid on time meanwhile. "
+                        "A deduction or a hold may wait for a legal reviewer's ruling after the wages are handed over.")
+            p = {}
+            for i in range(1, DEDUCTION_ROWS + 1):
+                p[f"head_{i}"] = st.selectbox(f"Deduction {i} you propose: what it recovers", list(DEDUCTION_HEADS),
+                                              index=None, format_func=DEDUCTION_HEADS.get, placeholder="None",
+                                              key=f"desk_cw_head_{i}_{cid}")
+                p[f"amount_{i}"] = st.number_input(f"Deduction {i}: the amount, in whole rupees", min_value=0,
+                                                   max_value=TOPS["monthly_wage"], value=None, step=1,
+                                                   key=f"desk_cw_amount_{i}_{cid}")
+            p["hold"] = st.checkbox(PROPOSE["hold"], key=f"desk_cw_hold_{cid}")
+            for name in ("set_off", "cap"):
+                p[name] = st.number_input(PROPOSE[name], min_value=0, max_value=TOPS["leave_balance"], value=None,
+                                          step=1, key=f"desk_cw_{name}_{cid}")
+            go = st.form_submit_button("Start the Case Room", type="primary")
+    if go:
+        _start(cid, v, p)
+
+
+def facts_body(v: dict) -> tuple[dict, list[str]]:
+    """The facts as POST /v1/cases/{id}/casework takes them, and the plain names of those still missing: an
+    acknowledgement's date on a resignation only, a term's expiry on a fixed term only (shared/ff_case.unconfirmed)."""
+    out, missing = {}, []
+    resigned, fixed = v.get("event") == "resignation", v.get("fixed_term") == "Yes"
+    for name in FACTS:
+        if (name == "ack_date" and not resigned) or (name == "term_expired" and not fixed):
+            continue
+        value = _fact_value(name, v.get(name))
+        if value is None:
+            missing.append(FACTS[name])
+        else:
+            out[name] = value
+    return out, missing
+
+
+def proposals_body(p: dict, event) -> tuple[list[dict], list[str]]:
+    """What is proposed, as POST /v1/cases/{id}/casework takes it (its kinds: shared/ff_case.PROPOSALS), and what stops
+    it, in plain words: a deduction with no amount or none chosen, a head chosen twice, a set-off on an exit that is not
+    a resignation. Who proposed each is the form's words, never sent."""
+    out, problems, heads = [], [], []
+    for i in range(1, DEDUCTION_ROWS + 1):
+        head, amount = p.get(f"head_{i}"), p.get(f"amount_{i}")
+        if head is None and not amount:
+            continue
+        if head is None or not amount:
+            problems.append(f"deduction {i} needs both what it recovers and an amount above 0")
+        elif head in heads:
+            problems.append(f"{DEDUCTION_HEADS.get(head, head)} is chosen twice: one deduction for each")
+        else:
+            heads.append(head)
+            out.append({"kind": "deduction", "head": head, "amount": int(amount)})
+    if p.get("hold"):
+        out.append({"kind": "hold_until_clearance"})
+    if p.get("set_off") and event != "resignation":
+        problems.append("leave is set off against the notice of a resignation only")
+    elif p.get("set_off"):
+        out.append({"kind": "set_off_leave", "days": int(p["set_off"])})
+    if p.get("cap"):
+        out.append({"kind": "stated_cap", "value": int(p["cap"])})
+    return out, problems
+
+
+def _start(cid: str, v: dict, p: dict | None = None) -> None:
+    body, missing = facts_body(v)
+    if missing:
+        st.error("Please give every fact before you start: " + "; ".join(missing) + ".")
+        return
+    proposed, problems = proposals_body(p or {}, v.get("event"))
+    if problems:
+        st.error("Please check what you propose: " + "; ".join(problems) + ".")
+        return
+    status, out = _api("POST", _case_path(cid, "/casework"), {"facts": body, "proposed": proposed})
+    if status == 200:
+        st.session_state.desk_flash = ("ok", "Started. The Case Room is working out the settlement; a second payroll "
+                                             "person signs it before anything reaches payroll.")
+        st.rerun()
+    else:
+        st.error(_problem(status, "casework_start"))
+
+
+def _casework_view(case: dict, email: str, tenant_id) -> dict | None:
+    """GET /v1/cases/{id}/casework, kept in the session while the Case Room's view of the case is unchanged, so a tick
+    box does not call the service again. None, with a plain line drawn, when there is nothing to show."""
+    ss = st.session_state
+    kept = ss.setdefault("desk_cw_views", {})
+    cid, seen = case["case_id"], str((case.get("casework") or {}).get("updated_at") or "")
+    if cid in kept and kept[cid][0] == seen:
+        return kept[cid][1]
+    status, out = _api("GET", _case_path(cid, "/casework"))
+    if status != 200 or not isinstance(out, dict):
+        st.caption("The Case Room's statement could not be loaded just now. Please try again in a minute.")
+        return None
+    if not _seen_as(out, email, tenant_id):
+        st.warning(SIGN_IN)
+        return None
+    kept[cid] = (seen, out)
+    return out
+
+
+def _ack_label(b: dict) -> str:
+    return f"I acknowledge {_md(b.get('finding'))}"
+
+
+def _fact_text(name: str, value) -> str:
+    """A confirmed fact in plain words: the event's name, a flag as Yes or No, anything else as itself."""
+    if name == "event" and _word(value) in EXIT_EVENTS:
+        return EXIT_EVENTS[value]
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    return str(value)
+
+
+def _proposal_text(p: dict) -> str | None:
+    """A proposal on the case in plain words, with who proposed it (PROPOSED); None for one the page does not know."""
+    kind = _word(p.get("kind"))
+    if kind not in PROPOSED:
+        return None
+    said = {"deduction": f": {DEDUCTION_HEADS.get(_word(p.get('head')) or '', p.get('head'))}, {p.get('amount')} "
+                         "rupees", "set_off_leave": f": {p.get('days')} days",
+            "stated_cap": f": {p.get('value')} days, for the handbook's {p.get('clause')}"}.get(kind, "")
+    return PROPOSED[kind] + said
+
+
+def sign_off_card(case: dict, email: str, tenant_id) -> None:
+    """What the Case Room asks the second payroll person: the facts confirmed, the statement, what is paid now and what
+    waits for a ruling, its findings and each blocking finding. Approve stays disabled until every blocking finding is
+    acknowledged; sending it back needs a reason."""
+    view = _casework_view(case, email, tenant_id)
+    seat = view.get("seat") if isinstance(view, dict) and isinstance(view.get("seat"), dict) else None
+    if seat is None:
+        return
+    cid = case["case_id"]
+    with st.container(border=True):
+        st.markdown("**The Case Room's statement, for a second payroll person's sign-off**")
+        lines = [f"**Started by:** {_md(view.get('opened_by'))}" + (" (you)" if view.get("opened_by_you") else "")]
+        if _word(seat.get("due_by")):
+            lines.append(f"**Sign by:** {_md(seat['due_by'])}, the day the final wages are due")
+        facts = view.get("facts") if isinstance(view.get("facts"), dict) else {}
+        shown = [f"{_md(FACTS[k].split(' (')[0].rstrip('?'))}: {_md(_fact_text(k, facts[k]))}" for k in FACTS
+                 if k in facts]
+        if shown:
+            lines.append("**The facts confirmed:**  \n" + "  \n".join(shown))
+        proposed = [t for t in (_proposal_text(x) for x in _list(view.get("proposed")) if isinstance(x, dict)) if t]
+        if proposed:
+            lines.append("**Proposed on the case (never paid or deducted until a person decides):**  \n"
+                         + "  \n".join(_md(t) for t in proposed))
+        st.markdown("  \n".join(lines))
+        if _word(seat.get("statement")):
+            st.markdown("**The statement:**  \n" + _md(seat["statement"]))
+        tracks = seat.get("tracks") if isinstance(seat.get("tracks"), dict) else {}
+        for key, said in (("pay_now", "Paid now"), ("dispute", "Waits for a ruling")):
+            items = [_md(i.replace("_", " ")) for i in _list(tracks.get(key)) if isinstance(i, str)]
+            if items:
+                st.markdown(f"**{said}:** " + ", ".join(items))
+        notes = [f"{_md(a.get('text'))} ({_md(a.get('kind'))})" for a in _list(seat.get("advocacy"))
+                 if isinstance(a, dict) and a.get("kind") != "blocking" and _word(a.get("text"))]
+        if notes:
+            st.markdown("**The Advocate's notes for the employee:**  \n" + "  \n".join(notes))
+        blocking = [b for b in _list(seat.get("blocking")) if isinstance(b, dict) and _word(b.get("id"))]
+        for b in blocking:
+            st.markdown(f"**Blocking finding {_md(b.get('finding'))}:** {_md(b.get('why'))}")
+        if _word(seat.get("refused")):
+            st.warning("The last answer given here was not taken: " + _md(seat["refused"]))
+        if view.get("opened_by_you"):
+            st.info("You started this case, so a second payroll person signs it.")
+            return
+        if view.get("pending"):
+            st.info("An answer was sent. The Case Room is taking it up.")
+            return
+        if not view.get("can_sign"):
+            st.caption("A payroll person who did not start this case signs it.")
+            return
+        acked = [b["id"] for b in blocking if st.checkbox(_ack_label(b), key=f"desk_cw_ack_{cid}_{b['id']}")]
+        reason = st.text_area("Your reason (needed to send it back)", max_chars=1000, key=f"desk_cw_reason_{cid}")
+        every = len(acked) == len(blocking)
+        if not every:
+            st.caption("Approve stays disabled until you acknowledge every blocking finding.")
+        approve = st.button("Approve and sign", type="primary", disabled=not every, key=f"desk_cw_approve_{cid}")
+        reject = st.button("Send it back", key=f"desk_cw_reject_{cid}")
+    if approve and every:
+        _sign(cid, "approve", reason, acked)
+    elif reject:
+        if str(reason or "").strip():
+            _sign(cid, "reject", reason, [])
+        else:
+            st.error("Please give your reason for sending it back.")
+
+
+def fact_card(case: dict, email: str, tenant_id) -> None:
+    """What the Case Room waits for on a case opened without a fact it needs: the facts it asks for, in plain words, to
+    the payroll queue's readers; to the person who opened the case, a form asking each, every one needed."""
+    view = _casework_view(case, email, tenant_id)
+    if not isinstance(view, dict):
+        return
+    cid, asked = case["case_id"], [k for k in _list(view.get("asked")) if k in FACTS]
+    with st.container(border=True):
+        st.markdown("**The Case Room waits for a fact to go on**")
+        lines = [f"**Opened by:** {_md(view.get('opened_by'))}" + (" (you)" if view.get("opened_by_you") else "")]
+        if asked:
+            lines.append("**It asks for:** " + "; ".join(_md(FACTS[k]) for k in asked))
+        st.markdown("  \n".join(lines))
+        if view.get("pending"):
+            st.info("The facts were sent. The Case Room is taking them up.")
+            return
+        if not view.get("can_supply"):
+            st.caption("The person who opened this case gives the facts it asks for.")
+            return
+        with st.form(f"desk_cw_facts_{cid}"):
+            v = {name: _fact_input(name, f"desk_cw_give_{name}_{cid}") for name in asked}
+            go = st.form_submit_button("Give these facts", type="primary")
+    if go:
+        _supply(cid, v, asked)
+
+
+def supplied_body(v: dict, asked) -> tuple[dict, list[str]]:
+    """The facts the Case Room asks for, as POST /v1/cases/{id}/casework/facts takes them, and the plain names of those
+    not given: it takes every one it asks for, and no other."""
+    out, missing = {}, []
+    for name in asked:
+        value = _fact_value(name, v.get(name))
+        if value is None:
+            missing.append(FACTS[name])
+        else:
+            out[name] = value
+    return out, missing
+
+
+def _supply(cid: str, v: dict, asked) -> None:
+    body, missing = supplied_body(v, asked)
+    if missing:
+        st.error("Please give every fact the Case Room asks for: " + "; ".join(missing) + ".")
+        return
+    status, out = _api("POST", _case_path(cid, "/casework/facts"), {"facts": body})
+    st.session_state.setdefault("desk_cw_views", {}).pop(cid, None)
+    if status == 200:
+        st.session_state.desk_flash = ("ok", "Sent. The Case Room goes on from where it stopped; a second payroll "
+                                             "person still signs the settlement.")
+        st.rerun()
+    else:
+        st.error(_problem(status, "supply"))
+
+
+def _sign(cid: str, decision: str, reason, acked: list) -> None:
+    status, out = _api("POST", _case_path(cid, "/casework/sign"),
+                       {"decision": decision, "reason": str(reason or "").strip(), "acknowledged": acked})
+    st.session_state.setdefault("desk_cw_views", {}).pop(cid, None)
+    if status == 200:
+        st.session_state.desk_flash = ("ok", "Signed. The Case Room takes your answer up now." if decision == "approve"
+                                       else "Sent back with your reason. The case shows that it was sent back at the "
+                                            "sign-off.")
+        st.rerun()
+    else:
+        st.error(_problem(status, "sign"))
+
+
+def plan_review_card(case: dict, email: str, tenant_id) -> None:
+    """What the Case Room asks the person who started the case: the steps its plan adds to the approved template.
+    Approve runs the plan; sending it back, with a reason, runs the template unchanged. The payroll queue's other
+    readers read it and do not answer it."""
+    view = _casework_view(case, email, tenant_id)
+    plan = view.get("plan") if isinstance(view, dict) and isinstance(view.get("plan"), dict) else None
+    if plan is None:
+        return
+    cid = case["case_id"]
+    with st.container(border=True):
+        st.markdown("**The Case Room's plan departs from the approved template**")
+        lines = [f"**Started by:** {_md(view.get('opened_by'))}" + (" (you)" if view.get("opened_by_you") else "")]
+        if _word(plan.get("due_by")):
+            lines.append(f"**Review by:** {_md(plan['due_by'])}, the first working day after the acknowledgement")
+        added = [_md(d) for d in _list(plan.get("departures")) if isinstance(d, str)]
+        if added:
+            lines.append("**What it adds:**  \n" + "  \n".join(added))
+        st.markdown("  \n".join(lines))
+        st.caption("Approve, and the Case Room runs its plan. Send it back with your reason, and it runs the approved "
+                   "template unchanged.")
+        if _word(plan.get("refused")):
+            st.warning("The last answer given here was not taken: " + _md(plan["refused"]))
+        if view.get("pending"):
+            st.info("An answer was sent. The Case Room is taking it up.")
+            return
+        if not view.get("can_review"):
+            st.caption("The person who started this case reviews its plan.")
+            return
+        reason = st.text_area("Your reason (needed to send the plan back)", max_chars=1000,
+                              key=f"desk_cw_plan_reason_{cid}")
+        approve = st.button("Approve the plan", type="primary", key=f"desk_cw_plan_ok_{cid}")
+        reject = st.button("Send it back: run the template", key=f"desk_cw_plan_no_{cid}")
+    if approve:
+        _review(cid, "approve", reason)
+    elif reject:
+        if str(reason or "").strip():
+            _review(cid, "reject", reason)
+        else:
+            st.error("Please give your reason for sending the plan back.")
+
+
+def _review(cid: str, decision: str, reason) -> None:
+    status, out = _api("POST", _case_path(cid, "/casework/review"),
+                       {"decision": decision, "reason": str(reason or "").strip()})
+    st.session_state.setdefault("desk_cw_views", {}).pop(cid, None)
+    if status == 200:
+        st.session_state.desk_flash = ("ok", "Approved. The Case Room runs its plan now." if decision == "approve"
+                                       else "Sent back with your reason. The Case Room runs the approved template.")
+        st.rerun()
+    else:
+        st.error(_problem(status, "review"))
+
+
+# ---------------------------------------------------------------- a legal reviewer's rulings
+def rulings_section(email: str, tenant_id) -> None:
+    """For a legal reviewer (grc_member): the company's contested points waiting for a ruling, each with what the
+    seat asks and nothing of the case but its reference."""
+    st.subheader("Rulings the Case Room asks for")
+    st.caption("Points of law the Case Room's Bench could not settle on a leaver's exit-dues case. Choose one reading "
+               "of each, with your reason; everything else about the case stays with payroll.")
+    status, got = _api("GET", "/v1/casework/rulings")
+    if status != 200 or not isinstance(got, dict):
+        st.caption("The rulings could not be loaded just now. Please try again in a minute.")
+        return
+    if not _seen_as(got, email, tenant_id):
+        st.warning(SIGN_IN)
+        return
+    items = [r for r in _list(got.get("rulings")) if isinstance(r, dict) and _case_path(r.get("case_id"))]
+    if not items:
+        st.caption("No point waits for a ruling.")
+    for r in items:
+        ruling_card(r, _word(got.get("switch")))
+    if got.get("more") is True:
+        st.caption("Only the first rulings are shown here. Some others are not.")
+
+
+def _reading_lines(c: dict, votes: dict, favourable) -> list[str]:
+    """One candidate reading: what it says, its basis, who reads it so, its quotes, the Bench's samples for it, and
+    whether it is the reading more favourable to the employee."""
+    out = [f"**Reading {_md(c['id'].replace('_', ' '))}:** {_md(c.get('says'))}"]
+    if _word(c.get("basis")):
+        out.append(f"Basis: {_md(c['basis'])}")
+    by = [_md(b) for b in _list(c.get("by")) if isinstance(b, str) and b.strip()]
+    if by:
+        out.append("Read so by: " + "; ".join(by))
+    out += [f"Quoted: {_md(q)}" for q in _list(c.get("quotes")) if isinstance(q, str) and q.strip()]
+    n = votes.get(c["id"])
+    if isinstance(n, int) and not isinstance(n, bool):
+        out.append(f"The Bench's samples that chose it: {n}")
+    if c["id"] == favourable:
+        out.append("This is the reading more favourable to the employee.")
+    return out
+
+
+def ruling_card(r: dict, switch) -> None:
+    """One contested point: the question, each reading with its basis, the Bench's votes and the evidence, and the date
+    to rule by; then one reading chosen, with a reason. The case is shown by its reference alone."""
+    cid, point = r["case_id"], _word(r.get("point")) or ""
+    readings = [c for c in _list(r.get("candidates")) if isinstance(c, dict) and _word(c.get("id"))]
+    votes = r.get("votes") if isinstance(r.get("votes"), dict) else {}
+    with st.container(border=True):
+        lines = [f"**Case reference:** {_ref(r)}", f"**The point:** {_md(point.replace('_', ' '))}",
+                 f"**Rule by:** {_md(r['due_by'])}, the day the gratuity is due" if _word(r.get("due_by"))
+                 else "**Rule by:** no statutory clock waits for this ruling"]
+        if _word(r.get("question")):
+            lines.append(f"**The question:** {_md(r['question'])}")
+        if _word(r.get("basis")):
+            lines.append(f"**It rests on:** {_md(r['basis'])}")
+        st.markdown("  \n".join(lines))
+        for c in readings:
+            st.markdown("  \n".join(_reading_lines(c, votes, r.get("favourable"))))
+        evidence = [e for e in _list(r.get("evidence")) if isinstance(e, dict) and _word(e.get("quote"))]
+        if evidence:
+            st.markdown("**The evidence on the board:**  \n" + "  \n".join(
+                f"{_md(str(e.get('claim') or '').replace('_', ' '))}: {_md(e['quote'])}" for e in evidence))
+        if _word(r.get("refused")):
+            st.warning("The last ruling given here was not taken: " + _md(r["refused"]))
+        if r.get("pending"):
+            st.info("A ruling was sent. The Case Room is taking it up.")
+            return
+        if not r.get("can_rule"):
+            st.caption("Casework is off for your company, so the Case Room takes no ruling now." if switch == "off"
+                       else "This point cannot be ruled on here just now.")
+            return
+        with st.form(f"desk_cw_rule_{cid}"):
+            chosen = st.radio("Your ruling", [c["id"] for c in readings], index=None,
+                              format_func=lambda i: i.replace("_", " "), key=f"desk_cw_reading_{cid}")
+            reason = st.text_area("Your reason", max_chars=1000, key=f"desk_cw_rule_reason_{cid}")
+            go = st.form_submit_button("Rule on this point", type="primary")
+    if go:
+        _rule(cid, point, chosen, reason)
+
+
+def _rule(cid: str, point: str, reading, reason) -> None:
+    reading, reason = _word(reading), str(reason or "").strip()
+    if not reading or not reason:
+        st.error("Please choose one reading and give your reason.")
+        return
+    status, out = _api("POST", _case_path(cid, "/casework/rule"), {"point": point, "reading": reading, "reason": reason})
+    if status == 200:
+        st.session_state.desk_flash = ("ok", "Ruled. The Case Room takes your ruling up now.")
+        st.rerun()
+    else:
+        st.error(_problem(status, "rule"))
 
 
 def routed_half(tenant_id: str, offer: dict) -> None:
@@ -857,6 +1405,8 @@ def desk_page(user):
     raise_section(offer, why)
     mine_section(got.get("mine"))
     if has_queue_role(roles):
-        inbox_section(got.get("inbox"), email, roles)
+        inbox_section(got.get("inbox"), email, roles, tenant_id, _word(got.get("casework")))
     if got.get("more") is True:
         st.caption("Only the latest cases are shown here. Some older ones are not.")
+    if GRC in roles:
+        rulings_section(email, tenant_id)          # a legal reviewer's own list: the payroll queue is not theirs
